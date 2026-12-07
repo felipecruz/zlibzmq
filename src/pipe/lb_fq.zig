@@ -8,24 +8,34 @@ const std = @import("std");
 const Msg = @import("../core/msg.zig").Msg;
 const Pipe = @import("pipe.zig").Pipe;
 
-const PipeList = struct {
+/// libzmq's array_t: a pipe list whose order encodes state (active,
+/// eligible, matching, ...) as prefixes. Also used by `Dist`.
+pub const PipeList = struct {
     items: std.ArrayList(*Pipe) = .empty,
 
-    fn index(self: *const PipeList, pipe: *Pipe) usize {
-        return std.mem.indexOfScalar(*Pipe, self.items.items, pipe).?;
+    pub fn index(self: *const PipeList, pipe: *Pipe) usize {
+        return self.find(pipe).?;
     }
 
-    fn swap(self: *PipeList, a: usize, b: usize) void {
+    pub fn find(self: *const PipeList, pipe: *Pipe) ?usize {
+        return std.mem.indexOfScalar(*Pipe, self.items.items, pipe);
+    }
+
+    pub fn at(self: *const PipeList, i: usize) *Pipe {
+        return self.items.items[i];
+    }
+
+    pub fn swap(self: *PipeList, a: usize, b: usize) void {
         std.mem.swap(*Pipe, &self.items.items[a], &self.items.items[b]);
     }
 
-    fn erase(self: *PipeList, pipe: *Pipe) void {
+    pub fn erase(self: *PipeList, pipe: *Pipe) void {
         // Order of the tail does not matter beyond the active boundary, which
         // the callers have already adjusted.
         _ = self.items.orderedRemove(self.index(pipe));
     }
 
-    fn len(self: *const PipeList) usize {
+    pub fn len(self: *const PipeList) usize {
         return self.items.items.len;
     }
 };

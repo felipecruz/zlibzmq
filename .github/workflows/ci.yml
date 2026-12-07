@@ -83,11 +83,7 @@ jobs:
           cache-key: tsan
       - name: Unit tests under ThreadSanitizer
         run: zig build test -Dtsan=true
-      # Known failure: test_hwm hits a data race on inproc connect-before-bind
-      # when the connecting socket closes before the bind (inherited from
-      # libzmq's design). Make this step blocking once it is fixed.
-      - name: Conformance tests under ThreadSanitizer (non-blocking)
-        continue-on-error: true
+      - name: Conformance tests under ThreadSanitizer
         run: zig build conformance -Dtsan=true -Dlibzmq=libzmq-ref --summary all
 
   cross:

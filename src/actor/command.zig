@@ -38,8 +38,9 @@ pub const Command = struct {
         /// Sent to a socket to start its termination by the reaper.
         reap: *SocketBase,
         reaped,
-        /// Bind side processed a pending inproc connection.
-        inproc_connected,
+        /// Bind side processed a pending inproc connection: the connecting
+        /// socket finishes setting up its end of the pipe, on its own thread.
+        inproc_connected: struct { pipe: *Pipe, hwms: Pipe.Hwms },
         conn_failed,
         /// Sent to the context's term mailbox once all sockets are gone.
         done,

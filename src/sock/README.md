@@ -33,6 +33,20 @@ classDiagram
         rep: Rep
         push: Push
         pull: Pull
+        pub: Pub
+        sub: Sub
+        xpub: XPub
+        xsub: XSub
+    }
+    class XPub {
+        subscriptions: Mtrie(*Pipe)
+        dist: Dist
+        pending (un)subscriptions
+    }
+    class XSub {
+        subscriptions: Trie
+        fq: FairQueue
+        dist: Dist
     }
     class Pair {
         pipe: ?*Pipe
@@ -76,6 +90,12 @@ classDiagram
     Variant <|-- Rep
     Variant <|-- Push
     Variant <|-- Pull
+    Variant <|-- XPub
+    Variant <|-- XSub
+    Variant <|-- Pub
+    Variant <|-- Sub
+    Pub *-- XPub
+    Sub *-- XSub
     Req *-- Dealer
     Rep *-- Router
     Dealer ..> LoadBalancer
@@ -91,11 +111,53 @@ classDiagram
 |---|---|---|
 | `xattachPipe` | `SocketBase.attachPipe` (connect, or `bind` command) | add pipe to LB/FQ/routing table |
 | `xsend` / `xrecv` | `SocketBase.send` / `recv` | pattern semantics; return `Again` when it would block |
-| `xhasIn` / `xhasOut` | `ZMQ_EVENTS` (and later `zmq_poll`) | readiness |
+| `xhasIn` / `xhasOut` | `ZMQ_EVENTS`, and through it `zmq_poll` / `zmq_poller` | readiness |
 | `xreadActivated` / `xwriteActivated` | `Pipe` on `activate_read` / `activate_write` | return a pipe to the active set |
 | `xpipeTerminated` | `Pipe` after its termination handshake | forget the pipe |
-| `xsetsockopt` (optional) | `SocketBase.setsockopt` | type-specific options; returns `true` if it handled the option |
+| `xsetsockopt` / `xgetsockopt` (optional) | `SocketBase.setsockopt` / `getsockopt`, before the generic options | type-specific options; return `true` if they handled the option |
 | `initOptions`, `deinit` (optional) | `create` / `destroy` | defaults, cleanup |
+
+## PUB / SUB
+
+Subscriptions flow upstream as messages; data flows downstream through
+`Dist`, which sends each message to the pipes whose subscriptions match.
+
+```mermaid
+sequenceDiagram
+    participant A1 as app (SUB)
+    participant SUB as Sub → XSub
+    participant PUB as Pub → XPub
+    participant A2 as app (PUB)
+
+    A1->>SUB: setsockopt(ZMQ_SUBSCRIBE, "a")
+    SUB->>SUB: Trie.add("a") (cached for future publishers)
+    SUB->>PUB: subscribe command "a" (Dist.sendToAll)
+    PUB->>PUB: xreadActivated: Mtrie.add("a", pipe)
+    A2->>PUB: send("abc")
+    PUB->>PUB: Mtrie.match("abc") → Dist.match(pipe)
+    PUB->>SUB: "abc" (Dist.sendToMatching; full pipes drop it unless ZMQ_XPUB_NODROP)
+    A1->>SUB: recv
+    SUB->>SUB: Trie.check("abc") (SUB filters; XSUB passes everything)
+    SUB-->>A1: "abc"
+```
+
+XPUB also hands (un)subscriptions to the application as messages (a 1/0
+byte followed by the topic): new ones only, every one with
+`ZMQ_XPUB_VERBOSE[R]`, or all of them for the application to apply itself
+with `ZMQ_XPUB_MANUAL`. When a subscriber goes away, `Mtrie.rmAll` reports
+the topics nobody wants any more as unsubscriptions.
+
+## Socket monitor
+
+`zmq_socket_monitor[_versioned]` creates an internal PAIR, PUB or PUSH socket
+bound to an inproc endpoint and publishes events on it (format v1:
+`[u16 event, u32 value]` then the endpoint; v2: event, value count, values,
+local and remote endpoint). `SocketBase.event` is the entry point for
+raising events; inproc raises none in libzmq, so until TCP arrives the only
+event is `ZMQ_EVENT_MONITOR_STOPPED`, sent when monitoring stops, the socket
+closes or the context terminates. Unlike libzmq, events are sent with
+`ZMQ_DONTWAIT`: if nobody reads the monitor endpoint they are dropped rather
+than blocking the monitored socket.
 
 ## Unbind / disconnect (inproc)
 

@@ -36,6 +36,9 @@ pub const Options = struct {
     connected: bool = false,
     socket_id: i32 = 0,
     zero_copy: bool = true,
+    /// SUB filters incoming messages by subscription; XSUB doesn't.
+    filter: bool = false,
+    invert_matching: bool = false,
 
     pub fn routingId(self: *const Options) []const u8 {
         return self.routing_id[0..self.routing_id_size];
@@ -79,6 +82,7 @@ pub const Options = struct {
             c.ZMQ_IMMEDIATE => self.immediate = try boolInt(int),
             c.ZMQ_IPV6 => self.ipv6 = try boolInt(int) != 0,
             c.ZMQ_CONFLATE => self.conflate = try boolInt(int) != 0,
+            c.ZMQ_INVERT_MATCHING => self.invert_matching = (int orelse return error.Inval) != 0,
             else => return error.Inval,
         }
     }
@@ -102,6 +106,7 @@ pub const Options = struct {
             c.ZMQ_IPV6 => return putInt(optval, optvallen, @intFromBool(self.ipv6)),
             c.ZMQ_CONFLATE => return putInt(optval, optvallen, @intFromBool(self.conflate)),
             c.ZMQ_TYPE => return putInt(optval, optvallen, self.type),
+            c.ZMQ_INVERT_MATCHING => return putInt(optval, optvallen, @intFromBool(self.invert_matching)),
             else => return error.Inval,
         }
     }
@@ -133,6 +138,13 @@ pub fn putInt(optval: []u8, optvallen: *usize, value: i32) err.Error!void {
 pub fn putExact(comptime T: type, optval: []u8, optvallen: *usize, value: T) err.Error!void {
     if (optvallen.* != @sizeOf(T)) return error.Inval;
     @memcpy(optval[0..@sizeOf(T)], std.mem.asBytes(&value));
+}
+
+/// Socket-level values (libzmq's do_getsockopt<T>: ZMQ_RCVMORE, ZMQ_FD,
+/// ZMQ_EVENTS, ...): any buffer at least `T`-sized; the rest is zeroed and
+/// the length updated. Generic options use the exact-size `putInt`.
+pub fn putValue(comptime T: type, optval: []u8, optvallen: *usize, value: T) err.Error!void {
+    return putBytes(optval, optvallen, std.mem.asBytes(&value));
 }
 
 /// Binary/string options: buffer must be large enough; the rest is zeroed.

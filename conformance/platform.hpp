@@ -16,6 +16,7 @@
 #endif
 
 #define ZMQ_POLL_BASED_ON_POLL 1
+#define ZMQ_HAVE_PPOLL 1
 #define ZMQ_HAVE_IPC 1
 #define ZMQ_HAVE_UIO 1
 #define ZMQ_HAVE_IFADDRS 1

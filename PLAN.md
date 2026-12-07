@@ -190,17 +190,26 @@ Phases 4–5 are where most of the schedule risk lives.
 | 0 Scaffolding | ✅ done (2026-12-05) | `build.zig` (static+shared `libzmq`, `-Ddraft`, `-Dlibzmq=`, `-Dct=<test>`), `zmq.h` translated with translate-c, all 97 `zmq_*` functions defined with **comptime-checked signatures against the header**; exports exactly 70 stable / 97 draft symbols. Upstream tests compile against us via `zig build conformance`. |
 | 1 Core primitives | ✅ done (2026-12-05) | err/errno mapping, clock, z85, yqueue, ypipe (lock-free SPSC), ypipe_conflate, msg (64-byte zmq_msg_t, VSM/LMSG/CMSG/ZCLMSG, refcounts, groups), metadata, pthread mutex/condvar, signaler (eventfd/socketpair), mailbox + safe mailbox. `zmq_msg_*` C API wired. `random` moved to Phase 5 (only CURVE needs it). |
 | 2 Actor model + inproc | ✅ done (2026-12-07) | ctx (slots, lazy start, term/shutdown, pending inproc connects, `ZMQ_THREAD_*` options applied to background threads: sched policy/priority, Linux affinity, `ZMQbg/...` names), io threads, reaper, kqueue/epoll poller with timers, object/own ownership + term handshake, pipes (HWM, conflate, term protocol), socket_base (blocking send/recv with timeouts, command throttling, inproc unbind/disconnect), inproc transport, PAIR/DEALER/ROUTER/REQ/REP + PUSH/PULL (pulled forward from Phase 3), core sockopts, `zmq_sendiov`/`zmq_recviov`. `examples/reqrep.c` runs (`zig build example-reqrep`); a binary compiled against reference libzmq runs unchanged on zlibzmq. |
+| 3 Socket patterns | ✅ done (2026-12-07) | `dist`; PUB/SUB/XPUB/XSUB with `trie`/`mtrie`/`radix_tree` (`src/sub/`, iterative and OOM-safe, libzmq's mtrie/radix unit tests ported) and XPUB verbose/verboser/manual/manual-last-value/nodrop/welcome-msg, ZMQ_INVERT_MATCHING, ZMQ_ONLY_FIRST_SUBSCRIBE, ZMQ_TOPICS_COUNT; `zmq_poll`, `zmq_ppoll` (pselect, as libzmq), `zmq_poller_*`, `zmq_timers_*`; `zmq_proxy`/`zmq_proxy_steerable` (libzmq's zmq_poll-based variant); socket monitor (v1/v2 events; only MONITOR_STOPPED until TCP exists). Also fixed: the inproc connect-before-bind data race (pending pipes defer termination; HWMs travel in `inproc_connected`), a use-after-free on the connecting socket's tag, and seqnum accounting on OOM in `pendConnection`. Not done: thread-safe sockets in the poller (no CLIENT/SERVER yet), `zmq_socket_monitor_pipes_stats` (needs io threads, Phase 4). |
 
 Conformance passing (stable and `-Ddraft=true`): `test_atomics`, `test_capabilities`, `test_base85`,
 `test_pair_inproc`, `test_reqrep_inproc`, `test_invalid_rep`, `test_msg_flags`, `test_ancillaries`,
-`test_timeo`, `test_many_sockets`, `test_iov`, `test_hwm`, `test_sockopt_hwm`.
-Stable only: `test_ctx_options` (its draft-only zero-copy subtest needs TCP), `test_ctx_destroy`
-(its draft subtests need `zmq_poller`).
+`test_timeo`, `test_many_sockets`, `test_iov`, `test_hwm`, `test_sockopt_hwm`, `test_timers`,
+`test_inproc_connect`, `test_disconnect_inproc`, `test_getsockopt_memset`, `test_pubsub`,
+`test_pub_invert_matching`, `test_xpub_nodrop`, `test_xpub_verbose`, `test_xpub_welcome_msg`,
+`test_proxy_hwm` — also clean under `-Dtsan=true`.
+Stable only: `test_ctx_options` (its draft zero-copy subtest needs TCP), `test_ctx_destroy` (its draft
+poller subtest passes for DEALER but needs the thread-safe CLIENT socket).
+Draft only: `test_xsub_verbose`, `test_pubsub_topics_count`.
+Partially passing, waiting on TCP (Phase 4): `test_poller` (45/49; the rest also need CLIENT/SERVER),
+`test_xpub_manual`, `test_xpub_manual_last_value`, `test_spec_*`, `test_req_*`, `test_router_*`,
+`test_conflate`, `test_immediate`, `test_hwm_pubsub`, `test_proxy*`, `test_monitor`.
 
-Next up (Phase 3), by unblocked upstream tests: PUB/SUB/XPUB/XSUB (`test_inproc_connect`,
-`test_disconnect_inproc`, `test_getsockopt_memset`), `zmq_poll`/`zmq_poller` (draft
-`test_ctx_destroy`), `zmq_timers` (`test_timers`). Many other tests (`test_spec_*`, `test_conflate`,
-`test_immediate`, `test_req_*`, `test_router_*`) already pass their inproc cases and wait on TCP (Phase 4).
+Deviations from libzmq worth knowing: monitor events are sent non-blocking (dropped, not stalling the
+socket, when nobody reads the monitor endpoint); XPUB's `rmAll` decrements ZMQ_TOPICS_COUNT, which
+libzmq forgets to; recoverable OOM returns ENOMEM in the tries and poller where libzmq aborts.
+
+Next up: Phase 4 (TCP/IPC, ZMTP 3.x, NULL mechanism), which unblocks most of the remaining upstream tests.
 
 Perf note: 200k inproc REQ/REP round trips ≈ 2.9 s vs 2.3 s for reference libzmq (ReleaseFast, macOS); pipe arrays use linear search and command throttling uses the clock instead of rdtsc — revisit in Phase 7.
 

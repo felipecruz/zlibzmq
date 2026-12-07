@@ -32,10 +32,11 @@ with modern tooling.
 
 ## Status
 
-The port is at the end of Phase 2 of 8. Inproc transport works, as do the PAIR,
-DEALER, ROUTER, REQ, REP, PUSH and PULL socket types. TCP, IPC, PUB/SUB, `zmq_poll`
-and security are not implemented yet. See [PLAN.md](PLAN.md#9-status) for details and
-the list of conformance tests that pass.
+The port is at the end of Phase 3 of 8. Inproc transport works, with the PAIR, DEALER,
+ROUTER, REQ, REP, PUSH, PULL, PUB, SUB, XPUB and XSUB socket types, plus `zmq_poll`,
+`zmq_poller`, `zmq_timers`, `zmq_proxy` and the socket monitor. TCP, IPC and security are
+not implemented yet. See [PLAN.md](PLAN.md#9-status) for details and the list of
+conformance tests that pass.
 
 Platforms: macOS (kqueue) and Linux (epoll). Windows is out of scope for now.
 
@@ -78,9 +79,11 @@ GitHub Actions (`.github/workflows/`):
 | `src/c_api.zig` | the exported `zmq_*` functions |
 | `src/actor/` | context, ownership/termination, I/O threads, reaper |
 | `src/sock/` | `SocketBase` and the socket types |
-| `src/pipe/` | message pipes, load balancing, fair queueing |
+| `src/pipe/` | message pipes, load balancing, fair queueing, distribution |
+| `src/sub/` | subscription tries for PUB/SUB |
 | `src/core/` | messages, lock-free queues, mailboxes, errors |
-| `src/poll/`, `src/os/` | kqueue/epoll reactor, libc wrappers |
+| `src/poll/` | io-thread reactor; `zmq_poll`, `zmq_poller`, `zmq_timers` |
+| `src/proxy.zig`, `src/os/` | `zmq_proxy`; libc wrappers |
 | `conformance/` | glue for building libzmq's test suite against this library |
 | `docs/architecture.md` | overview and diagrams |
 

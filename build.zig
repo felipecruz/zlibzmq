@@ -17,14 +17,32 @@ const conformance_tests = [_][]const u8{
     "test_iov",
     "test_hwm",
     "test_sockopt_hwm",
+    "test_timers",
+    "test_inproc_connect",
+    "test_disconnect_inproc",
+    "test_getsockopt_memset",
+    "test_pubsub",
+    "test_pub_invert_matching",
+    "test_xpub_nodrop",
+    "test_xpub_verbose",
+    "test_xpub_welcome_msg",
+    "test_proxy_hwm",
 };
 
 /// Expected to pass only without -Ddraft=true: the draft build compiles in
 /// subtests that need later phases (TCP for test_ctx_options' zero-copy
-/// test, zmq_poller for test_ctx_destroy).
+/// test, the thread-safe CLIENT socket for test_ctx_destroy's poller test).
 const conformance_tests_stable_only = [_][]const u8{
     "test_ctx_options",
     "test_ctx_destroy",
+};
+
+/// Expected to pass only with -Ddraft=true: tests of draft APIs that the
+/// stable build compiles out. test_poller is not here yet: it passes all
+/// but its CLIENT/SERVER and TCP subtests.
+const conformance_tests_draft_only = [_][]const u8{
+    "test_xsub_verbose",
+    "test_pubsub_topics_count",
 };
 
 pub fn build(b: *std.Build) void {
@@ -104,6 +122,7 @@ pub fn build(b: *std.Build) void {
     const ct = Conformance{ .b = b, .target = target, .optimize = optimize, .lib = static_lib, .libzmq_dir = libzmq_dir, .draft = draft, .tsan = tsan };
     for (conformance_tests) |name| conformance_step.dependOn(ct.run(name));
     if (!draft) for (conformance_tests_stable_only) |name| conformance_step.dependOn(ct.run(name));
+    if (draft) for (conformance_tests_draft_only) |name| conformance_step.dependOn(ct.run(name));
     if (single_test) |name| {
         const step = b.step("ct", "Run the upstream test named by -Dct");
         step.dependOn(ct.run(name));

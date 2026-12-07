@@ -23,62 +23,66 @@ const Options = @import("../sock/options.zig").Options;
 
 const message_pipe_granularity = 256;
 
-/// One direction of a pipe pair.
-pub const UPipe = union(enum) {
-    normal: YPipe(Msg, message_pipe_granularity),
-    conflate: YPipeConflate,
+/// One direction of a pipe pair: a normal or a conflating queue, whose writer
+/// and reader run on different threads.
+///
+/// Deliberately not a union. Dispatching on a tagged union (`switch
+/// (self.*)`) loads the whole value, and in safe builds so does checking an
+/// untagged union's active field. Either way one thread copies the other
+/// thread's half of the lock-free queue: a data race (TSan, Linux). The kind
+/// is an immutable flag and the queue is used in place through a pointer.
+pub const UPipe = struct {
+    is_conflate: bool,
+    storage: [storage_size]u8 align(storage_align),
+
+    const Normal = YPipe(Msg, message_pipe_granularity);
+    const storage_size = @max(@sizeOf(Normal), @sizeOf(YPipeConflate));
+    const storage_align = @max(@alignOf(Normal), @alignOf(YPipeConflate));
+
+    fn normal(self: *UPipe) *Normal {
+        std.debug.assert(!self.is_conflate);
+        return @ptrCast(&self.storage);
+    }
+
+    fn conflated(self: *UPipe) *YPipeConflate {
+        std.debug.assert(self.is_conflate);
+        return @ptrCast(&self.storage);
+    }
 
     fn create(allocator: std.mem.Allocator, conflate: bool) error{NoMem}!*UPipe {
         const p = allocator.create(UPipe) catch return error.NoMem;
         errdefer allocator.destroy(p);
-        if (conflate) {
-            p.* = .{ .conflate = undefined };
-            p.conflate.init();
-        } else {
-            p.* = .{ .normal = undefined };
-            try p.normal.init(allocator);
-        }
+        p.is_conflate = conflate;
+        if (conflate) p.conflated().init() else try p.normal().init(allocator);
         return p;
     }
 
     fn destroy(self: *UPipe, allocator: std.mem.Allocator) void {
-        switch (self.*) {
-            .normal => |*p| p.deinit(),
-            .conflate => |*p| p.deinit(),
-        }
+        if (self.is_conflate) self.conflated().deinit() else self.normal().deinit();
         allocator.destroy(self);
     }
 
     fn write(self: *UPipe, m: Msg, incomplete: bool) void {
-        switch (self.*) {
-            .normal => |*p| p.write(m, incomplete) catch @panic("out of memory"),
-            .conflate => |*p| p.write(m, incomplete) catch unreachable,
+        if (self.is_conflate) {
+            self.conflated().write(m, incomplete) catch unreachable;
+        } else {
+            self.normal().write(m, incomplete) catch @panic("out of memory");
         }
     }
     fn unwrite(self: *UPipe) ?Msg {
-        return switch (self.*) {
-            inline else => |*p| p.unwrite(),
-        };
+        return if (self.is_conflate) self.conflated().unwrite() else self.normal().unwrite();
     }
     fn flush(self: *UPipe) bool {
-        return switch (self.*) {
-            inline else => |*p| p.flush(),
-        };
+        return if (self.is_conflate) self.conflated().flush() else self.normal().flush();
     }
     fn checkRead(self: *UPipe) bool {
-        return switch (self.*) {
-            inline else => |*p| p.checkRead(),
-        };
+        return if (self.is_conflate) self.conflated().checkRead() else self.normal().checkRead();
     }
     fn read(self: *UPipe) ?Msg {
-        return switch (self.*) {
-            inline else => |*p| p.read(),
-        };
+        return if (self.is_conflate) self.conflated().read() else self.normal().read();
     }
     fn probe(self: *UPipe, func: *const fn (*const Msg) bool) bool {
-        return switch (self.*) {
-            inline else => |*p| p.probe(func),
-        };
+        return if (self.is_conflate) self.conflated().probe(func) else self.normal().probe(func);
     }
 };
 
@@ -106,6 +110,14 @@ pub const Pipe = struct {
     /// Routing id assigned by a ROUTER socket (owned).
     routing_id: []u8 = &.{},
     conflate: bool,
+    /// Inproc connect before bind: the peer end isn't attached to a socket
+    /// yet and still carries our thread id, so no command may be sent to it.
+    peer_pending: bool = false,
+    /// terminate(delay) requested while `peer_pending`; runs on `peerConnected`.
+    deferred_term: ?bool = null,
+
+    /// HWM settings for one pipe end (see `applyHwms`).
+    pub const Hwms = struct { in_boost: i32, out_boost: i32, inhwm: i32, outhwm: i32 };
 
     const State = enum {
         active,
@@ -297,12 +309,35 @@ pub const Pipe = struct {
     }
 
     pub fn sendHwmsToPeer(self: *Pipe, inhwm: i32, outhwm: i32) void {
-        if (self.state == .active) self.object.sendPipeHwm(self.peer.?, inhwm, outhwm);
+        // A pending peer gets its HWMs when the bind side attaches it.
+        if (self.state == .active and !self.peer_pending) self.object.sendPipeHwm(self.peer.?, inhwm, outhwm);
+    }
+
+    pub fn applyHwms(self: *Pipe, h: Hwms) void {
+        self.setHwmsBoost(h.in_boost, h.out_boost);
+        self.setHwms(h.inhwm, h.outhwm);
+    }
+
+    /// The bind side attached our peer (inproc connect before bind).
+    pub fn peerConnected(self: *Pipe, hwms: Hwms) void {
+        std.debug.assert(self.peer_pending);
+        self.applyHwms(hwms);
+        self.peer_pending = false;
+        if (self.deferred_term) |delay| {
+            self.deferred_term = null;
+            self.terminate(delay);
+        }
     }
 
     /// Starts termination. With `delay`, pending inbound messages may still
     /// be read before the pipe goes away.
     pub fn terminate(self: *Pipe, delay: bool) void {
+        if (self.peer_pending) {
+            // Stop writing now; the handshake starts once the peer is attached.
+            self.out_active = false;
+            self.deferred_term = delay;
+            return;
+        }
         self.delay = delay;
 
         switch (self.state) {
@@ -368,7 +403,7 @@ pub const Pipe = struct {
 
     fn processActivateWrite(self: *Pipe, msgs_read: u64) void {
         self.peers_msgs_read = msgs_read;
-        if (!self.out_active and self.state == .active) {
+        if (!self.out_active and self.state == .active and self.deferred_term == null) {
             self.out_active = true;
             self.sink.?.writeActivated(self);
         }

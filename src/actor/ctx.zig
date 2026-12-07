@@ -386,14 +386,16 @@ pub const Ctx = struct {
             self.connectInprocSockets(bound.socket, &bound.options, pending, .connect_side);
             return;
         }
-        // The connecting socket will receive `inproc_connected` later.
-        endpoint.socket.own.incSeqnum();
         var owned = pending;
         owned.address = self.allocator.dupe(u8, address) catch return error.NoMem;
         self.pending.append(self.allocator, owned) catch {
             self.allocator.free(owned.address);
             return error.NoMem;
         };
+        // Nothing can fail from here on. The connecting socket will receive
+        // `inproc_connected` later; until then its pipe holds commands back.
+        endpoint.socket.own.incSeqnum();
+        pipes[0].peer_pending = true;
     }
 
     /// Completes pending connections to `address`, which `bind_socket` just bound.
@@ -431,27 +433,41 @@ pub const Ctx = struct {
         }
 
         const connect_options = &p.endpoint.options;
-        if (!connect_options.effectiveConflate()) {
-            p.connect_pipe.setHwmsBoost(bind_options.sndhwm, bind_options.rcvhwm);
-            p.bind_pipe.setHwmsBoost(connect_options.sndhwm, connect_options.rcvhwm);
-            p.connect_pipe.setHwms(connect_options.rcvhwm, connect_options.sndhwm);
-            p.bind_pipe.setHwms(bind_options.rcvhwm, bind_options.sndhwm);
-        } else {
-            p.connect_pipe.setHwms(-1, -1);
-            p.bind_pipe.setHwms(-1, -1);
-        }
+        const no_hwm: Pipe.Hwms = .{ .in_boost = -1, .out_boost = -1, .inhwm = -1, .outhwm = -1 };
+        const conflate = connect_options.effectiveConflate();
+        const connect_hwms: Pipe.Hwms = if (conflate) no_hwm else .{
+            .in_boost = bind_options.sndhwm,
+            .out_boost = bind_options.rcvhwm,
+            .inhwm = connect_options.rcvhwm,
+            .outhwm = connect_options.sndhwm,
+        };
+        p.bind_pipe.applyHwms(if (conflate) no_hwm else .{
+            .in_boost = connect_options.sndhwm,
+            .out_boost = connect_options.rcvhwm,
+            .inhwm = bind_options.rcvhwm,
+            .outhwm = bind_options.sndhwm,
+        });
+
+        // Read before `inproc_connected`: once that is processed, a closed
+        // connecting socket may be freed by the reaper.
+        const send_routing_id = connect_options.recv_routing_id and p.endpoint.socket.checkTag();
 
         switch (side) {
             .bind_side => {
-                // We are in the binding socket's thread: attach directly.
+                // We are in the binding socket's thread: attach directly. The
+                // connecting pipe belongs to the other thread, so its HWMs
+                // travel in the command.
                 bind_socket.processCommand(.{ .destination = &bind_socket.own.object, .args = .{ .bind = p.bind_pipe } });
-                bind_socket.own.object.sendInprocConnected(p.endpoint.socket);
+                bind_socket.own.object.sendInprocConnected(p.endpoint.socket, p.connect_pipe, connect_hwms);
             },
-            .connect_side => p.connect_pipe.object.sendBind(&bind_socket.own, p.bind_pipe, false),
+            .connect_side => {
+                // We are in the connecting socket's thread.
+                p.connect_pipe.applyHwms(connect_hwms);
+                p.connect_pipe.object.sendBind(&bind_socket.own, p.bind_pipe, false);
+            },
         }
 
         // A routing-id-aware connecting socket expects the bind side's id.
-        if (connect_options.recv_routing_id and p.endpoint.socket.checkTag())
-            pipe_.sendRoutingId(p.bind_pipe, bind_options);
+        if (send_routing_id) pipe_.sendRoutingId(p.bind_pipe, bind_options);
     }
 };

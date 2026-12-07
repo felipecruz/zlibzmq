@@ -12,9 +12,11 @@ Per-subsystem details, with more diagrams:
 | `src/c_api.zig` | the exported `zmq_*` C ABI | this page |
 | `src/actor/` | context, objects, ownership, commands, I/O threads, reaper | [actor/README.md](../src/actor/README.md) |
 | `src/sock/` | `SocketBase` and the socket types | [sock/README.md](../src/sock/README.md) |
-| `src/pipe/` | message pipes, load balancing, fair queueing | [pipe/README.md](../src/pipe/README.md) |
+| `src/pipe/` | message pipes, load balancing, fair queueing, distribution (`dist`) | [pipe/README.md](../src/pipe/README.md) |
+| `src/sub/` | subscription tries for PUB/SUB (`trie`, `mtrie`, `radix_tree`) | [sub/README.md](../src/sub/README.md) |
 | `src/core/` | messages, lock-free queues, mailboxes, signalers, errors | [core/README.md](../src/core/README.md) |
-| `src/poll/` | kqueue/epoll reactor | [actor/README.md](../src/actor/README.md#poller) |
+| `src/poll/` | kqueue/epoll reactor for io threads; `zmq_poll`, `zmq_poller`, `zmq_timers` for applications | [actor/README.md](../src/actor/README.md#poller) |
+| `src/proxy.zig` | `zmq_proxy` / `zmq_proxy_steerable` | — |
 | `src/os/` | thin libc wrappers (mutex, condvar, fds, background thread setup) | — |
 
 ## Layers

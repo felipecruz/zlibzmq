@@ -418,15 +418,20 @@ pub fn zmq_recviov(s: ?*anyopaque, iov: ?*c.struct_iovec, count: [*c]usize, flag
     return nread;
 }
 pub fn zmq_socket_monitor(s: ?*anyopaque, addr: [*c]const u8, events: c_int) callconv(.c) c_int {
-    _ = .{ s, addr, events };
-    return notImplemented(c_int);
+    // An int event mask sign-extends, like libzmq's implicit conversion.
+    return zmq_socket_monitor_versioned(s, addr, @bitCast(@as(i64, events)), 1, c.ZMQ_PAIR);
 }
 pub fn zmq_socket_monitor_versioned(s: ?*anyopaque, addr: [*c]const u8, events: u64, event_version: c_int, socket_type: c_int) callconv(.c) c_int {
-    _ = .{ s, addr, events, event_version, socket_type };
-    return notImplemented(c_int);
+    const socket = asSocket(s) orelse return fail(c_int, error.NotSock);
+    const endpoint: ?[]const u8 = if (addr == null) null else std.mem.span(addr);
+    socket.monitor(endpoint, events, event_version, socket_type) catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_socket_monitor_pipes_stats(s: ?*anyopaque) callconv(.c) c_int {
-    _ = s;
+    const socket = asSocket(s) orelse return fail(c_int, error.NotSock);
+    // libzmq requires ZMQ_EVENT_PIPES_STATS to be monitored.
+    if (socket.monitor_events & c.ZMQ_EVENT_PIPES_STATS == 0) return fail(c_int, error.Inval);
+    // TODO(phase 4): pipe statistics are gathered across io threads.
     return notImplemented(c_int);
 }
 pub fn zmq_socket_get_peer_state(s: ?*anyopaque, routing_id: ?*const anyopaque, routing_id_size: usize) callconv(.c) c_int {
@@ -454,107 +459,165 @@ pub fn zmq_disconnect_peer(s: ?*anyopaque, routing_id: u32) callconv(.c) c_int {
 // Polling, proxy
 
 pub fn zmq_poll(items: [*c]c.zmq_pollitem_t, nitems: c_int, timeout: c_long) callconv(.c) c_int {
-    _ = .{ items, nitems, timeout };
-    return notImplemented(c_int);
+    const n = zmq.zmq_poll.poll(items, nitems, timeout) catch |e| return fail(c_int, e);
+    return @intCast(n);
 }
 pub fn zmq_ppoll(items: [*c]c.zmq_pollitem_t, nitems: c_int, timeout: c_long, sigmask: [*c]const c.sigset_t) callconv(.c) c_int {
-    _ = .{ items, nitems, timeout, sigmask };
-    return notImplemented(c_int);
+    const n = zmq.zmq_poll.ppoll(items, nitems, timeout, @ptrCast(sigmask)) catch |e| return fail(c_int, e);
+    return @intCast(n);
 }
 pub fn zmq_proxy(frontend: ?*anyopaque, backend: ?*anyopaque, capture: ?*anyopaque) callconv(.c) c_int {
-    _ = .{ frontend, backend, capture };
-    return notImplemented(c_int);
+    return zmq_proxy_steerable(frontend, backend, capture, null);
 }
 pub fn zmq_proxy_steerable(frontend: ?*anyopaque, backend: ?*anyopaque, capture: ?*anyopaque, control: ?*anyopaque) callconv(.c) c_int {
-    _ = .{ frontend, backend, capture, control };
-    return notImplemented(c_int);
+    if (frontend == null or backend == null) return fail(c_int, error.Fault);
+    // libzmq doesn't check the others; a stale pointer gets ENOTSOCK here.
+    const f = asSocket(frontend) orelse return fail(c_int, error.NotSock);
+    const b = asSocket(backend) orelse return fail(c_int, error.NotSock);
+    const cap = if (capture == null) null else asSocket(capture) orelse return fail(c_int, error.NotSock);
+    const ctl = if (control == null) null else asSocket(control) orelse return fail(c_int, error.NotSock);
+    zmq.proxy.run(f, b, cap, ctl) catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_device(device_type: c_int, frontend: ?*anyopaque, backend: ?*anyopaque) callconv(.c) c_int {
     _ = device_type;
     return zmq_proxy(frontend, backend, null);
 }
 
+fn asPoller(p: ?*anyopaque) ?*zmq.SocketPoller {
+    const poller = p orelse return null;
+    return if (zmq.SocketPoller.checkTag(poller)) @ptrCast(@alignCast(poller)) else null;
+}
+
+/// libzmq's check_poller_registration_args.
+fn pollerAndSocket(poller: ?*anyopaque, s: ?*anyopaque) err.Error!struct { *zmq.SocketPoller, *zmq.SocketBase } {
+    const p = asPoller(poller) orelse return error.Fault;
+    return .{ p, asSocket(s) orelse return error.NotSock };
+}
+
+/// libzmq's check_poller_fd_registration_args.
+fn pollerForFd(poller: ?*anyopaque, fd: c.zmq_fd_t) err.Error!*zmq.SocketPoller {
+    const p = asPoller(poller) orelse return error.Fault;
+    if (fd == zmq.fd.retired) return error.BadF;
+    return p;
+}
+
 pub fn zmq_poller_new() callconv(.c) ?*anyopaque {
-    return notImplemented(?*anyopaque);
+    return zmq.SocketPoller.create(std.heap.c_allocator) catch |e| fail(?*anyopaque, e);
 }
 pub fn zmq_poller_destroy(poller_p: [*c]?*anyopaque) callconv(.c) c_int {
-    _ = poller_p;
-    return notImplemented(c_int);
+    if (poller_p == null) return fail(c_int, error.Fault);
+    const poller = asPoller(poller_p.*) orelse return fail(c_int, error.Fault);
+    poller.destroy();
+    poller_p.* = null;
+    return 0;
 }
 pub fn zmq_poller_size(poller: ?*anyopaque) callconv(.c) c_int {
-    _ = poller;
-    return notImplemented(c_int);
+    const p = asPoller(poller) orelse return fail(c_int, error.Fault);
+    return @intCast(p.size());
 }
 pub fn zmq_poller_add(poller: ?*anyopaque, s: ?*anyopaque, user_data: ?*anyopaque, events: c_short) callconv(.c) c_int {
-    _ = .{ poller, s, user_data, events };
-    return notImplemented(c_int);
+    const p, const socket = pollerAndSocket(poller, s) catch |e| return fail(c_int, e);
+    zmq.zmq_poll.checkEvents(events) catch |e| return fail(c_int, e);
+    p.add(socket, user_data, events) catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_poller_modify(poller: ?*anyopaque, s: ?*anyopaque, events: c_short) callconv(.c) c_int {
-    _ = .{ poller, s, events };
-    return notImplemented(c_int);
+    const p, const socket = pollerAndSocket(poller, s) catch |e| return fail(c_int, e);
+    zmq.zmq_poll.checkEvents(events) catch |e| return fail(c_int, e);
+    p.modify(socket, events) catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_poller_remove(poller: ?*anyopaque, s: ?*anyopaque) callconv(.c) c_int {
-    _ = .{ poller, s };
-    return notImplemented(c_int);
+    const p, const socket = pollerAndSocket(poller, s) catch |e| return fail(c_int, e);
+    p.remove(socket) catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_poller_wait(poller: ?*anyopaque, event: [*c]c.zmq_poller_event_t, timeout: c_long) callconv(.c) c_int {
-    _ = .{ poller, event, timeout };
-    return notImplemented(c_int);
+    const rc = zmq_poller_wait_all(poller, event, 1, timeout);
+    if (rc < 0 and event != null) {
+        event.* = .{ .socket = null, .fd = zmq.fd.retired, .user_data = null, .events = 0 };
+    }
+    // wait_all returns the number of events; wait returns 0 on success.
+    return if (rc >= 0) 0 else rc;
 }
 pub fn zmq_poller_wait_all(poller: ?*anyopaque, events: [*c]c.zmq_poller_event_t, n_events: c_int, timeout: c_long) callconv(.c) c_int {
-    _ = .{ poller, events, n_events, timeout };
-    return notImplemented(c_int);
+    const p = asPoller(poller) orelse return fail(c_int, error.Fault);
+    if (events == null) return fail(c_int, error.Fault);
+    if (n_events < 0) return fail(c_int, error.Inval);
+    const n = p.wait(events[0..@intCast(n_events)], timeout) catch |e| return fail(c_int, e);
+    return @intCast(n);
 }
 pub fn zmq_poller_fd(poller: ?*anyopaque, fd: [*c]c.zmq_fd_t) callconv(.c) c_int {
-    _ = .{ poller, fd };
-    return notImplemented(c_int);
+    const p = asPoller(poller) orelse return fail(c_int, error.Fault);
+    fd.* = p.signalerFd() catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_poller_add_fd(poller: ?*anyopaque, fd: c.zmq_fd_t, user_data: ?*anyopaque, events: c_short) callconv(.c) c_int {
-    _ = .{ poller, fd, user_data, events };
-    return notImplemented(c_int);
+    const p = pollerForFd(poller, fd) catch |e| return fail(c_int, e);
+    zmq.zmq_poll.checkEvents(events) catch |e| return fail(c_int, e);
+    p.addFd(fd, user_data, events) catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_poller_modify_fd(poller: ?*anyopaque, fd: c.zmq_fd_t, events: c_short) callconv(.c) c_int {
-    _ = .{ poller, fd, events };
-    return notImplemented(c_int);
+    const p = pollerForFd(poller, fd) catch |e| return fail(c_int, e);
+    zmq.zmq_poll.checkEvents(events) catch |e| return fail(c_int, e);
+    p.modifyFd(fd, events) catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_poller_remove_fd(poller: ?*anyopaque, fd: c.zmq_fd_t) callconv(.c) c_int {
-    _ = .{ poller, fd };
-    return notImplemented(c_int);
+    const p = pollerForFd(poller, fd) catch |e| return fail(c_int, e);
+    p.removeFd(fd) catch |e| return fail(c_int, e);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
 // Timers
 
+fn asTimers(p: ?*anyopaque) ?*zmq.Timers {
+    const timers = p orelse return null;
+    return if (zmq.Timers.checkTag(timers)) @ptrCast(@alignCast(timers)) else null;
+}
+
 pub fn zmq_timers_new() callconv(.c) ?*anyopaque {
-    return notImplemented(?*anyopaque);
+    return zmq.Timers.create(std.heap.c_allocator) catch |e| fail(?*anyopaque, e);
 }
 pub fn zmq_timers_destroy(timers_p: [*c]?*anyopaque) callconv(.c) c_int {
-    _ = timers_p;
-    return notImplemented(c_int);
+    // libzmq dereferences a NULL timers_p; fail like zmq_poller_destroy.
+    if (timers_p == null) return fail(c_int, error.Fault);
+    const timers = asTimers(timers_p.*) orelse return fail(c_int, error.Fault);
+    timers.destroy();
+    timers_p.* = null;
+    return 0;
 }
 pub fn zmq_timers_add(timers: ?*anyopaque, interval: usize, handler: ?*const c.zmq_timer_fn, arg: ?*anyopaque) callconv(.c) c_int {
-    _ = .{ timers, interval, handler, arg };
-    return notImplemented(c_int);
+    const t = asTimers(timers) orelse return fail(c_int, error.Fault);
+    return t.add(interval, handler, arg) catch |e| fail(c_int, e);
 }
 pub fn zmq_timers_cancel(timers: ?*anyopaque, timer_id: c_int) callconv(.c) c_int {
-    _ = .{ timers, timer_id };
-    return notImplemented(c_int);
+    const t = asTimers(timers) orelse return fail(c_int, error.Fault);
+    t.cancel(timer_id) catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_timers_set_interval(timers: ?*anyopaque, timer_id: c_int, interval: usize) callconv(.c) c_int {
-    _ = .{ timers, timer_id, interval };
-    return notImplemented(c_int);
+    const t = asTimers(timers) orelse return fail(c_int, error.Fault);
+    t.setInterval(timer_id, interval) catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_timers_reset(timers: ?*anyopaque, timer_id: c_int) callconv(.c) c_int {
-    _ = .{ timers, timer_id };
-    return notImplemented(c_int);
+    const t = asTimers(timers) orelse return fail(c_int, error.Fault);
+    t.reset(timer_id) catch |e| return fail(c_int, e);
+    return 0;
 }
+/// Returns -1 without setting errno when no timer is active, as libzmq does.
 pub fn zmq_timers_timeout(timers: ?*anyopaque) callconv(.c) c_long {
-    _ = timers;
-    return notImplemented(c_long);
+    const t = asTimers(timers) orelse return fail(c_long, error.Fault);
+    return t.timeout() orelse -1;
 }
 pub fn zmq_timers_execute(timers: ?*anyopaque) callconv(.c) c_int {
-    _ = timers;
-    return notImplemented(c_int);
+    const t = asTimers(timers) orelse return fail(c_int, error.Fault);
+    t.execute() catch |e| return fail(c_int, e);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -789,4 +852,124 @@ test "ctx thread options" {
     // Threads start with the options applied.
     const s = zmq_socket(ctx, c.ZMQ_PAIR).?;
     try std.testing.expectEqual(0, zmq_close(s));
+}
+
+test "monitor reports MONITOR_STOPPED (v1 and v2)" {
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const s = zmq_socket(ctx, c.ZMQ_DEALER).?;
+    defer _ = zmq_close(s);
+
+    // v1: [u16 event | u32 value], then the endpoint (empty here).
+    try std.testing.expectEqual(0, zmq_socket_monitor(s, "inproc://monitor-v1", c.ZMQ_EVENT_ALL));
+    const m1 = zmq_socket(ctx, c.ZMQ_PAIR).?;
+    defer _ = zmq_close(m1);
+    try std.testing.expectEqual(0, zmq_connect(m1, "inproc://monitor-v1"));
+    try std.testing.expectEqual(0, zmq_socket_monitor(s, null, 0));
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqual(6, zmq_recv(m1, &buf, buf.len, 0));
+    try std.testing.expectEqual(@as(u16, c.ZMQ_EVENT_MONITOR_STOPPED), std.mem.readInt(u16, buf[0..2], .native));
+    try std.testing.expectEqual(0, zmq_recv(m1, &buf, buf.len, 0));
+
+    // v2: event, value count, values, local and remote endpoints.
+    try std.testing.expectEqual(0, zmq_socket_monitor_versioned(s, "inproc://monitor-v2", c.ZMQ_EVENT_MONITOR_STOPPED, 2, c.ZMQ_PUSH));
+    const m2 = zmq_socket(ctx, c.ZMQ_PULL).?;
+    defer _ = zmq_close(m2);
+    try std.testing.expectEqual(0, zmq_connect(m2, "inproc://monitor-v2"));
+    try std.testing.expectEqual(0, zmq_socket_monitor(s, null, 0));
+    var event: u64 = 0;
+    try std.testing.expectEqual(8, zmq_recv(m2, &event, 8, 0));
+    try std.testing.expectEqual(@as(u64, c.ZMQ_EVENT_MONITOR_STOPPED), event);
+    var count: u64 = 0;
+    try std.testing.expectEqual(8, zmq_recv(m2, &count, 8, 0));
+    try std.testing.expectEqual(@as(u64, 1), count);
+    try std.testing.expectEqual(8, zmq_recv(m2, &buf, buf.len, 0));
+    try std.testing.expectEqual(0, zmq_recv(m2, &buf, buf.len, 0));
+    try std.testing.expectEqual(0, zmq_recv(m2, &buf, buf.len, 0));
+    var more: c_int = 1;
+    var more_len: usize = @sizeOf(c_int);
+    try std.testing.expectEqual(0, zmq_getsockopt(m2, c.ZMQ_RCVMORE, &more, &more_len));
+    try std.testing.expectEqual(0, more);
+}
+
+test "monitor argument errors" {
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const s = zmq_socket(ctx, c.ZMQ_DEALER).?;
+    defer _ = zmq_close(s);
+
+    try expectErrno(c.ENOTSOCK, zmq_socket_monitor(null, "inproc://m", 0));
+    try expectErrno(c.EPROTONOSUPPORT, zmq_socket_monitor(s, "tcp://127.0.0.1:5555", 0));
+    try expectErrno(c.EINVAL, zmq_socket_monitor(s, "no-scheme", 0));
+    // v1 events are 16 bits wide; the monitor socket must be one-way.
+    try expectErrno(c.EINVAL, zmq_socket_monitor_versioned(s, "inproc://m", 1 << 16, 1, c.ZMQ_PAIR));
+    try expectErrno(c.EINVAL, zmq_socket_monitor_versioned(s, "inproc://m", 0, 2, c.ZMQ_DEALER));
+    // Stopping when nothing is monitored is fine; no monitor socket is left behind.
+    try std.testing.expectEqual(0, zmq_socket_monitor(s, null, 0));
+}
+
+test "a monitored socket closes and terminates without a reader" {
+    const ctx = zmq_ctx_new().?;
+    const s = zmq_socket(ctx, c.ZMQ_PAIR).?;
+    try std.testing.expectEqual(0, zmq_socket_monitor(s, "inproc://unread", c.ZMQ_EVENT_ALL));
+    try std.testing.expectEqual(0, zmq_close(s));
+    try std.testing.expectEqual(0, zmq_ctx_term(ctx));
+}
+
+const ProxyArgs = struct { front: ?*anyopaque, back: ?*anyopaque, capture: ?*anyopaque, control: ?*anyopaque, rc: c_int = -2 };
+
+fn runProxy(arg: ?*anyopaque) callconv(.c) void {
+    const a: *ProxyArgs = @ptrCast(@alignCast(arg.?));
+    a.rc = zmq_proxy_steerable(a.front, a.back, a.capture, a.control);
+}
+
+test "steerable proxy forwards, captures, reports statistics and terminates" {
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+
+    const front = zmq_socket(ctx, c.ZMQ_PULL).?;
+    const back = zmq_socket(ctx, c.ZMQ_PUSH).?;
+    const capture = zmq_socket(ctx, c.ZMQ_PUSH).?;
+    const control = zmq_socket(ctx, c.ZMQ_PAIR).?;
+    try std.testing.expectEqual(0, zmq_bind(front, "inproc://proxy-front"));
+    try std.testing.expectEqual(0, zmq_bind(back, "inproc://proxy-back"));
+    try std.testing.expectEqual(0, zmq_bind(capture, "inproc://proxy-capture"));
+    try std.testing.expectEqual(0, zmq_bind(control, "inproc://proxy-control"));
+
+    const client = zmq_socket(ctx, c.ZMQ_PUSH).?;
+    const worker = zmq_socket(ctx, c.ZMQ_PULL).?;
+    const tap = zmq_socket(ctx, c.ZMQ_PULL).?;
+    const steer = zmq_socket(ctx, c.ZMQ_PAIR).?;
+    try std.testing.expectEqual(0, zmq_connect(client, "inproc://proxy-front"));
+    try std.testing.expectEqual(0, zmq_connect(worker, "inproc://proxy-back"));
+    try std.testing.expectEqual(0, zmq_connect(tap, "inproc://proxy-capture"));
+    try std.testing.expectEqual(0, zmq_connect(steer, "inproc://proxy-control"));
+
+    var args: ProxyArgs = .{ .front = front, .back = back, .capture = capture, .control = control };
+    const thread = zmq_threadstart(runProxy, &args).?;
+
+    try std.testing.expectEqual(5, sendStr(client, "hello", c.ZMQ_SNDMORE));
+    try std.testing.expectEqual(1, sendStr(client, "!", 0));
+    try expectRecv(worker, "hello");
+    try expectRecv(worker, "!");
+    try expectRecv(tap, "hello");
+    try expectRecv(tap, "!");
+
+    try std.testing.expectEqual(10, sendStr(steer, "STATISTICS", 0));
+    var stats: [8]u64 = undefined;
+    for (&stats) |*v| try std.testing.expectEqual(8, zmq_recv(steer, v, 8, 0));
+    // frontend recv (msgs, bytes), frontend send, backend recv, backend send.
+    try std.testing.expectEqual([8]u64{ 2, 6, 0, 0, 0, 0, 2, 6 }, stats);
+
+    try std.testing.expectEqual(9, sendStr(steer, "TERMINATE", 0));
+    zmq_threadclose(thread);
+    try std.testing.expectEqual(0, args.rc);
+
+    for ([_]?*anyopaque{ front, back, capture, control, client, worker, tap, steer }) |s| _ = zmq_close(s);
+}
+
+test "proxy argument errors" {
+    try expectErrno(c.EFAULT, zmq_proxy(null, null, null));
+    var not_a_socket: u64 = 0;
+    try expectErrno(c.ENOTSOCK, zmq_proxy(&not_a_socket, &not_a_socket, null));
 }

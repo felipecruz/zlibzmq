@@ -126,3 +126,60 @@ flowchart LR
 - `FairQueue.recvPipe(msg)` round-robins across active pipes. It returns the
   pipe a message came from (REQ and ROUTER use it) and stays on one pipe
   until a multipart message is complete.
+
+## Dist (PUB/XPUB, XSUB)
+
+`dist.zig` sends one message to many pipes. Its `PipeList` is split into
+nested prefixes:
+
+```mermaid
+flowchart LR
+    subgraph list["PipeList"]
+        direction LR
+        m0["p0"] --- m1["p1"] --- a0["p2"] --- e0["p3"] --- x0["p4"]
+    end
+    match["matching = 2:<br/>current message goes here"] -.-> m1
+    act["active = 3:<br/>can take messages"] -.-> a0
+    elig["eligible = 4:<br/>joins at the next message"] -.-> e0
+    pas["p4: at HWM until activate_write"] -.-> x0
+```
+
+- XPUB calls `match(pipe)` for each pipe whose subscription matches the first
+  frame, then `sendToMatching`. XSUB uses `sendToAll` for subscriptions.
+- A pipe attached, or reactivated, in the middle of a multipart message only
+  becomes eligible: it starts with the next message, so it never receives a
+  message's tail without its head.
+- A full pipe drops the message and leaves all three prefixes. It returns
+  with `activated` once the peer has read enough messages.
+- Large messages are not copied: the payload gets one reference per
+  receiving pipe (`addRefs`), minus the writes that failed.
+
+## Inproc connect before bind
+
+When a socket connects to an inproc address nobody has bound yet, both pipe
+ends are created by the connecting thread, and the bind-side end can't have
+its real thread id until the bind happens. libzmq lets the two threads touch
+both ends during that window; ThreadSanitizer finds data races there
+(`test_hwm`). This port keeps each end on its owning thread:
+
+- The connecting end is marked `peer_pending`. Until the bind completes it
+  sends no commands to its peer: `terminate` only stops writes and is
+  replayed later (`deferred_term`), and HWM changes aren't propagated.
+- The binding thread sets up its own end and sends the connecting socket an
+  `inproc_connected` command carrying that end's HWMs. The connecting thread
+  applies them in `Pipe.peerConnected` and replays a deferred termination.
+
+```mermaid
+sequenceDiagram
+    participant C as connecting socket
+    participant Ctx as ctx (pending list)
+    participant B as binding socket
+
+    C->>Ctx: connect: pipes created, pending entry, peer_pending = true
+    C->>C: close / disconnect: terminate() deferred
+    B->>Ctx: bind: connectPending
+    Ctx->>B: attach bind-side pipe (own thread)
+    B->>C: inproc_connected{pipe, hwms}
+    C->>C: peerConnected: apply HWMs, replay terminate
+    C->>B: pipe_term (now routed to the binding thread)
+```

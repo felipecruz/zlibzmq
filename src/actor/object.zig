@@ -84,8 +84,8 @@ pub const Object = struct {
         self.send(&self.ctx.reaper.?.object, .reaped);
     }
 
-    pub fn sendInprocConnected(self: *Object, socket: *SocketBase) void {
-        self.send(&socket.own.object, .inproc_connected);
+    pub fn sendInprocConnected(self: *Object, socket: *SocketBase, pipe: *Pipe, hwms: Pipe.Hwms) void {
+        self.send(&socket.own.object, .{ .inproc_connected = .{ .pipe = pipe, .hwms = hwms } });
     }
 
     pub fn sendDone(self: *Object) void {

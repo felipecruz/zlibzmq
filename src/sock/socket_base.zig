@@ -18,6 +18,7 @@ const Object = @import("../actor/object.zig").Object;
 const Own = @import("../actor/own.zig").Own;
 const Command = @import("../actor/command.zig").Command;
 const Ctx = @import("../actor/ctx.zig").Ctx;
+const sync = @import("../os/sync.zig");
 const Poller = @import("../poll/poller.zig");
 const pipe_ = @import("../pipe/pipe.zig");
 const Pipe = pipe_.Pipe;
@@ -31,6 +32,10 @@ const Router = @import("router.zig").Router;
 const Rep = @import("rep.zig").Rep;
 const Push = @import("push.zig").Push;
 const Pull = @import("pull.zig").Pull;
+const Pub = @import("pub.zig").Pub;
+const Sub = @import("sub.zig").Sub;
+const XPub = @import("xpub.zig").XPub;
+const XSub = @import("xsub.zig").XSub;
 
 /// Process commands at most once per this many recv calls on the fast path.
 const inbound_poll_rate = 100;
@@ -48,6 +53,10 @@ pub const Variant = union(enum) {
     rep: Rep,
     push: Push,
     pull: Pull,
+    @"pub": Pub,
+    sub: Sub,
+    xpub: XPub,
+    xsub: XSub,
 };
 
 /// An outbound inproc connection, kept so zmq_disconnect can find its pipe.
@@ -79,6 +88,12 @@ pub const SocketBase = struct {
     /// The last message received had the MORE flag.
     rcvmore: bool = false,
     last_endpoint: std.ArrayList(u8) = .empty,
+    /// zmq_socket_monitor state. Events can be raised from other threads
+    /// (the reaper, and io threads from phase 4 on), hence the lock.
+    monitor_sync: sync.Mutex = .{},
+    monitor_socket: ?*SocketBase = null,
+    monitor_events: u64 = 0,
+    monitor_event_version: c_int = 1,
     variant: Variant,
 
     pub fn fromObject(o: *Object) *SocketBase {
@@ -106,6 +121,10 @@ pub const SocketBase = struct {
             c.ZMQ_REP => .{ .rep = .{ .router = Router.init() } },
             c.ZMQ_PUSH => .{ .push = .{} },
             c.ZMQ_PULL => .{ .pull = .{} },
+            c.ZMQ_PUB => .{ .@"pub" = .{ .xpub = .init(ctx.allocator) } },
+            c.ZMQ_SUB => .{ .sub = .{ .xsub = .init(ctx.allocator) } },
+            c.ZMQ_XPUB => .{ .xpub = .init(ctx.allocator) },
+            c.ZMQ_XSUB => .{ .xsub = .init(ctx.allocator) },
             else => return error.Inval,
         };
         const self = ctx.allocator.create(SocketBase) catch return error.NoMem;
@@ -132,6 +151,9 @@ pub const SocketBase = struct {
 
     fn destroy(self: *SocketBase) void {
         const a = self.allocator();
+        self.monitor_sync.lock();
+        self.stopMonitor(true);
+        self.monitor_sync.unlock();
         switch (self.variant) {
             inline else => |*v| if (@hasDecl(@TypeOf(v.*), "deinit")) v.deinit(a),
         }
@@ -145,7 +167,9 @@ pub const SocketBase = struct {
     }
 
     pub fn checkTag(self: *const SocketBase) bool {
-        return self.tag == tag_good;
+        // Atomic: the bind side of a pending inproc connection checks
+        // whether the connecting socket was closed in the meantime.
+        return @atomicLoad(u32, &self.tag, .acquire) == tag_good;
     }
 
     // --- public API ---------------------------------------------------------
@@ -169,18 +193,23 @@ pub const SocketBase = struct {
 
     pub fn getsockopt(self: *SocketBase, option: c_int, optval: []u8, optvallen: *usize) err.Error!void {
         if (self.ctx_terminated) return error.Term;
+        // Socket-type specific options first.
+        const handled = switch (self.variant) {
+            inline else => |*v| if (@hasDecl(@TypeOf(v.*), "xgetsockopt")) try v.xgetsockopt(self, option, optval, optvallen) else false,
+        };
+        if (handled) return;
         switch (option) {
-            c.ZMQ_RCVMORE => return options_.putInt(optval, optvallen, @intFromBool(self.rcvmore)),
-            c.ZMQ_FD => return options_.putInt(optval, optvallen, self.mailbox.getFd()),
+            c.ZMQ_RCVMORE => return options_.putValue(c_int, optval, optvallen, @intFromBool(self.rcvmore)),
+            c.ZMQ_FD => return options_.putValue(c_int, optval, optvallen, self.mailbox.getFd()),
             c.ZMQ_EVENTS => {
                 try self.processCommands(0, false);
                 var events: i32 = 0;
                 if (self.hasOut()) events |= c.ZMQ_POLLOUT;
                 if (self.hasIn()) events |= c.ZMQ_POLLIN;
-                return options_.putInt(optval, optvallen, events);
+                return options_.putValue(c_int, optval, optvallen, events);
             },
             c.ZMQ_LAST_ENDPOINT => return options_.putString(optval, optvallen, self.last_endpoint.items),
-            c.ZMQ_THREAD_SAFE => return options_.putInt(optval, optvallen, 0),
+            c.ZMQ_THREAD_SAFE => return options_.putValue(c_int, optval, optvallen, 0),
             else => return self.own.options.getsockopt(option, optval, optvallen),
         }
     }
@@ -413,10 +442,106 @@ pub const SocketBase = struct {
         self.rcvmore = msg.hasMore();
     }
 
+    // --- monitor --------------------------------------------------------------
+
+    /// zmq_socket_monitor[_versioned]: publish `events` on a new socket of
+    /// `socket_type` bound to the inproc `endpoint`; a null endpoint stops
+    /// monitoring.
+    pub fn monitor(self: *SocketBase, endpoint: ?[]const u8, events: u64, event_version: c_int, socket_type: c_int) err.Error!void {
+        self.monitor_sync.lock();
+        defer self.monitor_sync.unlock();
+        if (self.ctx_terminated) return error.Term;
+        // Version 1 events are 16 bits wide.
+        if (event_version == 1 and events >> 16 != 0) return error.Inval;
+
+        const uri = endpoint orelse {
+            self.stopMonitor(true);
+            return;
+        };
+        const parsed = try parseUri(uri);
+        if (parsed.protocol != .inproc) return error.ProtoNoSupport;
+
+        if (self.monitor_socket != null) self.stopMonitor(true);
+        // One-way socket types that support SNDMORE.
+        switch (socket_type) {
+            c.ZMQ_PAIR, c.ZMQ_PUB, c.ZMQ_PUSH => {},
+            else => return error.Inval,
+        }
+
+        self.monitor_events = events;
+        self.monitor_event_version = event_version;
+        const s = try self.own.object.ctx.createSocket(socket_type);
+        self.monitor_socket = s;
+        // Never hold up context termination on pending events.
+        const linger: c_int = 0;
+        s.setsockopt(c.ZMQ_LINGER, std.mem.asBytes(&linger)) catch unreachable;
+        s.bind(uri) catch |e| {
+            self.stopMonitor(false);
+            return e;
+        };
+    }
+
+    /// Raises `event` if it is monitored. The endpoints are the local and
+    /// remote addresses of the connection, if any.
+    pub fn event(self: *SocketBase, event_type: u64, values: []const u64, local: []const u8, remote: []const u8) void {
+        self.monitor_sync.lock();
+        defer self.monitor_sync.unlock();
+        if (self.monitor_events & event_type != 0) self.monitorEvent(event_type, values, local, remote);
+    }
+
+    /// Sends one event, in the monitor's format version. Caller holds
+    /// `monitor_sync`. Unlike libzmq, sends never block: when nobody reads the
+    /// monitor endpoint, events are dropped rather than stalling this socket.
+    fn monitorEvent(self: *SocketBase, event_type: u64, values: []const u64, local: []const u8, remote: []const u8) void {
+        const s = self.monitor_socket orelse return;
+        switch (self.monitor_event_version) {
+            1 => {
+                // [u16 event, u32 value] then the endpoint.
+                std.debug.assert(event_type <= std.math.maxInt(u16) and values.len == 1);
+                var head: [6]u8 = undefined;
+                std.mem.writeInt(u16, head[0..2], @intCast(event_type), .native);
+                std.mem.writeInt(u32, head[2..6], @truncate(values[0]), .native);
+                if (!sendFrame(s, &head, true)) return;
+                _ = sendFrame(s, if (remote.len > 0) remote else local, false);
+            },
+            2 => {
+                // event, value count, values..., local endpoint, remote endpoint.
+                if (!sendFrame(s, std.mem.asBytes(&event_type), true)) return;
+                const count: u64 = values.len;
+                if (!sendFrame(s, std.mem.asBytes(&count), true)) return;
+                for (values) |v| if (!sendFrame(s, std.mem.asBytes(&v), true)) return;
+                if (!sendFrame(s, local, true)) return;
+                _ = sendFrame(s, remote, false);
+            },
+            else => {},
+        }
+    }
+
+    fn sendFrame(s: *SocketBase, bytes: []const u8, more: bool) bool {
+        var m: Msg = undefined;
+        m.initBuffer(bytes) catch return false;
+        const flags: c_int = c.ZMQ_DONTWAIT | if (more) c.ZMQ_SNDMORE else 0;
+        s.send(&m, flags) catch {
+            m.close() catch {};
+            return false;
+        };
+        return true;
+    }
+
+    /// Caller holds `monitor_sync`.
+    fn stopMonitor(self: *SocketBase, send_stopped_event: bool) void {
+        const s = self.monitor_socket orelse return;
+        if (send_stopped_event and self.monitor_events & c.ZMQ_EVENT_MONITOR_STOPPED != 0)
+            self.monitorEvent(c.ZMQ_EVENT_MONITOR_STOPPED, &.{0}, "", "");
+        s.close();
+        self.monitor_socket = null;
+        self.monitor_events = 0;
+    }
+
     /// zmq_close: hand the socket to the reaper, which finishes termination
     /// asynchronously.
     pub fn close(self: *SocketBase) void {
-        self.tag = tag_bad;
+        @atomicStore(u32, &self.tag, tag_bad, .release);
         self.own.object.sendReap(self);
     }
 
@@ -514,12 +639,22 @@ pub const SocketBase = struct {
 
     pub fn processCommand(self: *SocketBase, cmd: Command) void {
         switch (cmd.args) {
-            .stop => self.ctx_terminated = true,
+            .stop => {
+                // zmq_ctx_term: the monitor socket is ours, close it so it
+                // doesn't hold up termination.
+                self.monitor_sync.lock();
+                self.stopMonitor(true);
+                self.monitor_sync.unlock();
+                self.ctx_terminated = true;
+            },
             .bind => |pipe| {
                 self.attachPipe(pipe, false, false) catch @panic("out of memory");
                 self.own.processSeqnum();
             },
-            .inproc_connected => self.own.processSeqnum(),
+            .inproc_connected => |ic| {
+                ic.pipe.peerConnected(ic.hwms);
+                self.own.processSeqnum();
+            },
             .own => |child| {
                 self.own.processOwn(child);
                 self.own.processSeqnum();

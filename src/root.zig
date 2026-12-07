@@ -21,9 +21,16 @@ pub const Signaler = @import("core/signaler.zig");
 pub const mailbox = @import("core/mailbox.zig");
 pub const random = @import("core/random.zig");
 pub const Poller = @import("poll/poller.zig");
+pub const Timers = @import("poll/timers.zig");
+pub const SocketPoller = @import("poll/socket_poller.zig");
+pub const zmq_poll = @import("poll/zmq_poll.zig");
 pub const Ctx = @import("actor/ctx.zig").Ctx;
 pub const SocketBase = @import("sock/socket_base.zig").SocketBase;
+pub const Trie = @import("sub/trie.zig").Trie;
+pub const Mtrie = @import("sub/mtrie.zig").Mtrie;
+pub const RadixTree = @import("sub/radix_tree.zig").RadixTree;
 pub const capabilities = @import("capabilities.zig");
+pub const proxy = @import("proxy.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

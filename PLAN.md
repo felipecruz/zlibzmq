@@ -1,0 +1,212 @@
+# zlibzmq — libzmq rewritten in Zig
+
+Reference: `../libzmq` @ 46493370 (v4.3.6, ~50k LOC C++ in 281 files under `src/`).
+Toolchain: Zig 0.17.0 (pin it in `build.zig.zon`; Zig is pre-1.0 and std APIs churn between releases).
+Architecture docs with mermaid diagrams: [docs/architecture.md](docs/architecture.md) and `src/*/README.md`
+(update them when a phase changes how modules interact).
+
+## 1. Goals and non-goals
+
+**Goals**
+1. **Drop-in C ABI.** Build `libzmq.{so,dylib,a}` that exports the public `zmq.h` API
+   (98 `ZMQ_EXPORT` functions, same constants, same `zmq_msg_t` size/alignment, same errno
+   semantics). Existing C/C++ programs, czmq, goczmq and zyre link against it unchanged.
+2. **Wire compatible.** ZMTP 3.1 (with 3.0 / 2.0 / 1.0 peer downgrade), NULL / PLAIN / CURVE
+   mechanisms, ZAP — interoperable with C libzmq in both directions.
+3. **Native Zig API** as a thin, idiomatic layer (`zmq.Context`, `zmq.Socket`, error unions,
+   explicit allocators) on top of the same core. The C ABI is a shim over this, not the other way around.
+4. **Performance parity** with libzmq on the `perf/` benchmarks (within ~10%).
+
+**Non-goals (initially)** — kept out of v1, revisit later:
+PGM/EPGM, NORM, TIPC, VMCI, GSSAPI, Windows (wepoll/IOCP), `/dev/poll`, `pollset`, `select`.
+
+## 2. Strategy
+
+**Port the architecture faithfully, not line by line.** libzmq's semantics (HWM, linger,
+reconnect, termination ordering, subscription forwarding) are emergent properties of its
+actor model: io threads communicate *only* via commands over lock-free mailboxes, and sockets
+talk to sessions via `ypipe`-backed pipes. Re-designing that (e.g. onto `std.Io` or a
+generic async runtime) would mean re-discovering 15 years of edge cases. So:
+
+- Keep the object model: `ctx`, `io_thread`, `reaper`, `object`/`own` (ownership tree +
+  termination handshake), `pipe`, `session_base`, `socket_base`, engines, mechanisms.
+- Replace C++ inheritance with Zig idioms: tagged unions for closed sets (socket types,
+  mechanisms, transports, encoders/decoders); vtable structs only where the set is open
+  (`i_poll_events`, `i_engine`).
+- Use our own reactor (kqueue / epoll / poll) — do **not** depend on `std.Io` for the core
+  until it stabilises; isolate OS calls behind `src/os/` so this can change later.
+- Allocator is a `std.mem.Allocator` owned by the context; the C ABI uses `std.heap.c_allocator`.
+- Link libc (needed for `errno`, `getaddrinfo`, and to be a well-behaved C library).
+
+**Use the C++ test suite as the conformance oracle.** 146 of 152 files in `libzmq/tests` use only
+the public API (4 include internal headers; easy to stub). `build.zig` compiles them (Zig can
+build C++ and Unity) and links them against zlibzmq. Progress = number of upstream tests passing.
+
+## 3. Repository layout
+
+```
+zlibzmq/
+  build.zig, build.zig.zon
+  include/zmq.h, zmq_utils.h     # copied verbatim from libzmq (ABI contract)
+  src/
+    root.zig                     # native Zig API
+    c_api.zig                    # export fn zmq_* (errno mapping, msg_t layout asserts)
+    core/   err, clock, atomic, ypipe, yqueue, signaler, mailbox, mailbox_safe, msg,
+            metadata, array, blob, random, z85
+    poll/   poller.zig (interface), kqueue.zig, epoll.zig, poll.zig, timers
+    actor/  object, own, ctx, io_thread, reaper, io_object, command
+    pipe/   pipe, lb, fq, dist
+    sock/   socket_base, options, pair, push, pull, pub, sub, xpub, xsub, req, rep,
+            dealer, router, stream, (draft) client, server, radio, dish, gather,
+            scatter, peer, channel
+    sub/    trie, mtrie, radix_tree
+    session/ session_base, req_session, radio_session, dish_session
+    transport/ address, tcp, ipc, inproc, udp, ws, wss, vsock, socks
+    engine/ stream_engine_base, zmtp_engine, raw_engine, ws_engine, udp_engine,
+            v1/v2/v3_1 encoder+decoder, raw codec, ws codec
+    mech/   mechanism_base, null, plain_client/server, curve_client/server, zap_client
+    proxy.zig, poller_api.zig (zmq_poll / zmq_poller), monitor.zig
+  tests/        # Zig unit tests (ports of libzmq/unittests + new ones)
+  conformance/  # build glue to run ../libzmq/tests against us
+  interop/      # zlibzmq <-> C libzmq over tcp/ipc, all socket pairs × mechanisms
+  perf/         # Zig ports of local_lat/remote_lat/local_thr/remote_thr/inproc_*
+```
+
+## 4. Dependency replacement
+
+| libzmq dependency | zlibzmq |
+|---|---|
+| libsodium / tweetnacl (CURVE) | `std.crypto.nacl.Box` (Curve25519 + XSalsa20-Poly1305) |
+| `external/sha1` (WS handshake) | `std.crypto.hash.Sha1` |
+| GnuTLS (WSS) | deferred; `std.crypto.tls` has no server side — evaluate a C dep or own impl later |
+| `external/unity` | Zig tests for unit level; Unity only for running upstream C++ tests |
+| `external/wepoll` | out of scope (Windows later) |
+| pthreads | `std.Thread`, `std.Thread.Mutex/Condition`, `std.atomic.Value` |
+
+## 5. Phases
+
+Each phase ends with a measurable milestone. Rough size is Zig LOC to write.
+
+### Phase 0 — Scaffolding (≈1 wk)
+- `build.zig`: static + shared lib named `zmq`, Zig test step, `conformance` step building
+  `../libzmq/tests/*.cpp` + Unity against our lib, option `-Ddraft=true`.
+- Copy `zmq.h`; `c_api.zig` exports every symbol as a stub returning `-1/ENOTSUP`.
+- `comptime` asserts: `@sizeOf(zmq_msg_t) == 64`, constants match header (generate via `@cImport`).
+- CI: macOS (kqueue) + Linux (epoll), Zig version pinned.
+- **Milestone:** `nm` on our dylib lists the same exported symbols as libzmq's; `test_version` passes.
+
+### Phase 1 — Core primitives (≈3k LOC, 2 wks)
+`err` (errno mapping, `ETERM`, `EFSM`, `EMTHREAD` etc.), `clock`, `atomic_counter/ptr`,
+`yqueue` + `ypipe` + `ypipe_conflate` (lock-free SPSC — port carefully, memory orderings
+must match), `signaler` (socketpair/eventfd), `mailbox`, `mailbox_safe`, `msg`
+(VSM / LMSG / CMSG / ZCLMSG, refcounting, routing-id, group, metadata), `z85`, `random`.
+- **Milestone:** ported `unittest_ypipe`; msg tests; `test_msg_flags`, `test_msg_ffn` pass via C API.
+
+### Phase 2 — Actor model + inproc (≈4k LOC, 3 wks)
+`poller` (kqueue, epoll, poll fallback) + timers, `object`/`own` (command dispatch,
+term handshake), `ctx` (sockets, endpoints registry, io-thread pool, `zmq_ctx_*` options),
+`io_thread`, `reaper`, `pipe` (HWM, delimiter, term protocol), `socket_base`
+(send/recv paths, `ZMQ_FD`/`ZMQ_EVENTS`, linger, bind/connect/unbind/disconnect),
+`options` (all ~80 sockopts; table-driven), inproc transport, PAIR.
+- **Milestone:** `test_pair_inproc`, `test_ctx_options`, `test_ctx_destroy` pass (stable build).
+  `test_term_endpoint` was listed here but is TCP/IPC only; it moved to Phase 4. Inproc
+  unbind/disconnect is covered by Zig tests in `src/c_api.zig`.
+
+### Phase 3 — Socket patterns (≈4k LOC, 3 wks)
+`dist`; PUB/SUB/XPUB/XSUB (+ `trie`, `mtrie`, `radix_tree`,
+XPUB verbose/manual/welcome msg), REQ/REP (+ relaxed/correlate), DEALER/ROUTER (routing ids,
+mandatory, handover, probe), `zmq_poll`, `zmq_poller_*`, `zmq_proxy[_steerable]`, socket monitor.
+- **Milestone:** all inproc-only upstream tests for these patterns pass; ported
+  `unittest_mtrie`, `unittest_radix_tree`.
+
+### Phase 4 — Network + ZMTP (≈6k LOC, 5 wks) — *the critical phase*
+Address parsing/resolution (`tcp_address`, `ip_resolver`, IPv6, interface names, `ZMQ_BINDTODEVICE`),
+`tcp_listener`/`tcp_connecter` (reconnect ivl/max/backoff, `ZMQ_CONNECT_TIMEOUT`), IPC,
+`session_base`, `stream_engine_base`, `zmtp_engine` (greeting, version negotiation,
+handshake timer, heartbeats PING/PONG, `ZMQ_HANDSHAKE_IVL`), v1/v2/v3.1 encoders/decoders,
+NULL mechanism, metadata properties, STREAM + raw engine.
+- **Milestone:** tcp/ipc upstream tests pass (incl. `test_term_endpoint`, and `test_ctx_options` with `-Ddraft=true`); `interop/` matrix green: every socket pair ×
+  {zlibzmq bind, C connect} and reverse; fuzz tests (`test_*_null_fuzzer`) run under `zig build fuzz`.
+
+### Phase 5 — Security (≈2k LOC, 2 wks)
+`mechanism_base`, PLAIN client/server, CURVE client/server (cookie, nonce handling, `zmq_curve_keypair`/`public`),
+ZAP client (`inproc://zeromq.zap.01`), `ZMQ_ZAP_ENFORCE_DOMAIN`.
+- **Milestone:** `test_security_*` pass; CURVE interop with C libzmq; curve fuzzers run clean.
+
+### Phase 6 — Drafts & extra transports (≈4k LOC, 4 wks)
+CLIENT/SERVER, RADIO/DISH (+ UDP), GATHER/SCATTER, PEER, CHANNEL, `zmq_msg_set_group`,
+WS (+ SHA1 handshake), SOCKS5 proxy, vsock (Linux). WSS last, after TLS decision.
+- **Milestone:** upstream test suite with `-Ddraft=true` green except explicitly skipped transports.
+
+### Phase 7 — Hardening & ecosystem (ongoing, ≈3 wks initial)
+- Perf: port `perf/` tools; compare against C libzmq (latency, throughput, inproc); profile `msg`
+  copying, batching in encoders, ypipe flush.
+- Run **czmq**, **goczmq** and **zyre** test suites (sibling dirs) linked against zlibzmq.
+- Continuous fuzzing of decoders/mechanisms; TSan runs (`-fsanitize-thread`) on the conformance suite.
+- Native Zig API polish, docs, examples.
+
+### Phase 8 (later) — Windows, then possibly PGM/NORM/TIPC on demand.
+
+**Total:** ~25–30k Zig LOC, ~5–6 months for one experienced engineer to reach Phase 6;
+Phases 4–5 are where most of the schedule risk lives.
+
+## 6. Testing pyramid
+
+1. **Zig unit tests** next to each module (`zig build test`).
+2. **Upstream conformance:** `zig build conformance` — compiles libzmq's 146 public-API tests
+   against our lib; a `conformance/expected.txt` lists tests expected to pass, so regressions fail CI
+   and progress is visible.
+3. **Interop:** builds C libzmq from `../libzmq` and runs peer-to-peer matrices across
+   socket types, transports (tcp, ipc, ws) and mechanisms.
+4. **Fuzzing:** reuse the libzmq fuzzer harnesses + Zig's built-in fuzzing on decoders.
+5. **Ecosystem:** czmq / zyre selftests.
+
+## 7. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Zig std API churn (0.17 → 0.18 …) | Pin version; wrap OS/std calls in `src/os/`; upgrade deliberately |
+| Lock-free ypipe / memory ordering bugs | Port with identical orderings, TSan, stress tests |
+| C ABI subtleties (`errno` is per-thread libc errno, `zmq_msg_t` opaque layout, `zmq_free_fn` callbacks, `ZMQ_FD` semantics, edge-triggered signaling) | Comptime layout asserts; run upstream tests from day 1 |
+| Termination/linger races in `own`/`pipe` term protocol | Keep libzmq's handshake exactly; dedicated `test_ctx_destroy`/`test_term_*` stress loop |
+| WSS needs a TLS server | Defer; decide C dep (e.g. mbedTLS/BearSSL) vs. pure Zig later |
+| **Licensing:** libzmq is MPL-2.0; a translation of its source is a derivative work | zlibzmq should be MPL-2.0 with per-file headers crediting libzmq |
+
+## 8. Decisions
+
+1. ✅ Drop-in C ABI is **required**.
+2. ✅ v1 platforms: **macOS + Linux**.
+3. ✅ v1 = stable API + cheap draft functions/options behind `-Ddraft=true` (poller, timers,
+   monitor v2, small sockopts). Draft socket types are post-v1, but the core is designed for
+   thread-safe sockets from Phase 2. Phase 6 becomes post-v1.
+4. ✅ License: **MPL-2.0** (port of libzmq; per-file headers credit libzmq).
+5. ✅ OS layer calls libc directly via `std.c` (pthreads, sockets, kqueue/epoll). Zig 0.17
+   moved most of `std.posix` and the thread primitives behind `std.Io`, which we avoid in the core.
+
+## 9. Status
+
+| Phase | State | Notes |
+|---|---|---|
+| 0 Scaffolding | ✅ done (2026-12-05) | `build.zig` (static+shared `libzmq`, `-Ddraft`, `-Dlibzmq=`, `-Dct=<test>`), `zmq.h` translated with translate-c, all 97 `zmq_*` functions defined with **comptime-checked signatures against the header**; exports exactly 70 stable / 97 draft symbols. Upstream tests compile against us via `zig build conformance`. |
+| 1 Core primitives | ✅ done (2026-12-05) | err/errno mapping, clock, z85, yqueue, ypipe (lock-free SPSC), ypipe_conflate, msg (64-byte zmq_msg_t, VSM/LMSG/CMSG/ZCLMSG, refcounts, groups), metadata, pthread mutex/condvar, signaler (eventfd/socketpair), mailbox + safe mailbox. `zmq_msg_*` C API wired. `random` moved to Phase 5 (only CURVE needs it). |
+| 2 Actor model + inproc | ✅ done (2026-12-07) | ctx (slots, lazy start, term/shutdown, pending inproc connects, `ZMQ_THREAD_*` options applied to background threads: sched policy/priority, Linux affinity, `ZMQbg/...` names), io threads, reaper, kqueue/epoll poller with timers, object/own ownership + term handshake, pipes (HWM, conflate, term protocol), socket_base (blocking send/recv with timeouts, command throttling, inproc unbind/disconnect), inproc transport, PAIR/DEALER/ROUTER/REQ/REP + PUSH/PULL (pulled forward from Phase 3), core sockopts, `zmq_sendiov`/`zmq_recviov`. `examples/reqrep.c` runs (`zig build example-reqrep`); a binary compiled against reference libzmq runs unchanged on zlibzmq. |
+
+Conformance passing (stable and `-Ddraft=true`): `test_atomics`, `test_capabilities`, `test_base85`,
+`test_pair_inproc`, `test_reqrep_inproc`, `test_invalid_rep`, `test_msg_flags`, `test_ancillaries`,
+`test_timeo`, `test_many_sockets`, `test_iov`, `test_hwm`, `test_sockopt_hwm`.
+Stable only: `test_ctx_options` (its draft-only zero-copy subtest needs TCP), `test_ctx_destroy`
+(its draft subtests need `zmq_poller`).
+
+Next up (Phase 3), by unblocked upstream tests: PUB/SUB/XPUB/XSUB (`test_inproc_connect`,
+`test_disconnect_inproc`, `test_getsockopt_memset`), `zmq_poll`/`zmq_poller` (draft
+`test_ctx_destroy`), `zmq_timers` (`test_timers`). Many other tests (`test_spec_*`, `test_conflate`,
+`test_immediate`, `test_req_*`, `test_router_*`) already pass their inproc cases and wait on TCP (Phase 4).
+
+Perf note: 200k inproc REQ/REP round trips ≈ 2.9 s vs 2.3 s for reference libzmq (ReleaseFast, macOS); pipe arrays use linear search and command throttling uses the clock instead of rdtsc — revisit in Phase 7.
+
+Notes:
+- Zig 0.17 removed `@typeInfo(..).decls` (use `std.meta.declarations`), `**` array repetition
+  (use `@splat`), `Allocator.dupeZ` (use `dupeSentinel`), and most of `std.posix`; OS calls go
+  through `src/os/system.h` translated into the `sys` module.
+- Linux: cross-compiles cleanly (`-Dtarget=x86_64-linux-gnu`); not yet *executed* — needs a
+  Linux runner (Docker daemon was not running locally).

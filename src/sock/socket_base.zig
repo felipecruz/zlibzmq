@@ -1,0 +1,575 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Common socket machinery (libzmq's socket_base_t): option handling,
+//! blocking send/recv with timeouts, command processing, pipe bookkeeping,
+//! bind/connect, and termination (handed over to the reaper on close).
+//!
+//! Socket-type behaviour lives in `Variant`; each variant implements the
+//! `x*` hooks (xattachPipe, xsend, xrecv, xhasIn, xhasOut, ...).
+//! Diagrams: src/sock/README.md.
+
+const std = @import("std");
+const c = @import("zmq_h");
+const err = @import("../core/err.zig");
+const clock = @import("../core/clock.zig");
+const Msg = @import("../core/msg.zig").Msg;
+const Flags = @import("../core/msg.zig").Flags;
+const Mailbox = @import("../core/mailbox.zig").Mailbox;
+const Object = @import("../actor/object.zig").Object;
+const Own = @import("../actor/own.zig").Own;
+const Command = @import("../actor/command.zig").Command;
+const Ctx = @import("../actor/ctx.zig").Ctx;
+const Poller = @import("../poll/poller.zig");
+const pipe_ = @import("../pipe/pipe.zig");
+const Pipe = pipe_.Pipe;
+const options_ = @import("options.zig");
+const Options = options_.Options;
+
+const Pair = @import("pair.zig").Pair;
+const Dealer = @import("dealer.zig").Dealer;
+const Req = @import("req.zig").Req;
+const Router = @import("router.zig").Router;
+const Rep = @import("rep.zig").Rep;
+const Push = @import("push.zig").Push;
+const Pull = @import("pull.zig").Pull;
+
+/// Process commands at most once per this many recv calls on the fast path.
+const inbound_poll_rate = 100;
+/// Max time between command checks on the send fast path.
+const max_command_delay_us = 1000;
+
+/// Process-wide socket id counter.
+var max_socket_id: std.atomic.Value(i32) = .init(0);
+
+pub const Variant = union(enum) {
+    pair: Pair,
+    dealer: Dealer,
+    req: Req,
+    router: Router,
+    rep: Rep,
+    push: Push,
+    pull: Pull,
+};
+
+/// An outbound inproc connection, kept so zmq_disconnect can find its pipe.
+const Inproc = struct {
+    /// Owned copy of the endpoint address.
+    uri: []u8,
+    pipe: *Pipe,
+};
+
+const tag_good: u32 = 0xbaddecaf;
+const tag_bad: u32 = 0xdeadbeef;
+
+pub const SocketBase = struct {
+    own: Own,
+    /// Checked by the C API to catch invalid or closed socket pointers.
+    tag: u32 = tag_good,
+    mailbox: Mailbox(Command),
+    pipes: std.ArrayList(*Pipe) = .empty,
+    inprocs: std.ArrayList(Inproc) = .empty,
+    /// zmq_ctx_term / zmq_ctx_shutdown was called.
+    ctx_terminated: bool = false,
+    /// Termination finished; the reaper may free the socket.
+    destroyed: bool = false,
+    /// Set while the reaper owns the socket.
+    poller: ?*Poller = null,
+    handle: ?Poller.Handle = null,
+    last_command_us: u64 = 0,
+    ticks: u32 = 0,
+    /// The last message received had the MORE flag.
+    rcvmore: bool = false,
+    last_endpoint: std.ArrayList(u8) = .empty,
+    variant: Variant,
+
+    pub fn fromObject(o: *Object) *SocketBase {
+        return fromOwn(@fieldParentPtr("object", o));
+    }
+
+    pub fn fromOwn(o: *Own) *SocketBase {
+        return @fieldParentPtr("own", o);
+    }
+
+    fn allocator(self: *const SocketBase) std.mem.Allocator {
+        return self.own.object.ctx.allocator;
+    }
+
+    pub fn options(self: *SocketBase) *Options {
+        return &self.own.options;
+    }
+
+    pub fn create(ctx: *Ctx, socket_type: c_int, tid: u32) err.Error!*SocketBase {
+        const variant: Variant = switch (socket_type) {
+            c.ZMQ_PAIR => .{ .pair = .{} },
+            c.ZMQ_DEALER => .{ .dealer = .{} },
+            c.ZMQ_REQ => .{ .req = .{} },
+            c.ZMQ_ROUTER => .{ .router = Router.init() },
+            c.ZMQ_REP => .{ .rep = .{ .router = Router.init() } },
+            c.ZMQ_PUSH => .{ .push = .{} },
+            c.ZMQ_PULL => .{ .pull = .{} },
+            else => return error.Inval,
+        };
+        const self = ctx.allocator.create(SocketBase) catch return error.NoMem;
+        errdefer ctx.allocator.destroy(self);
+
+        var opts: Options = .{};
+        opts.type = socket_type;
+        opts.socket_id = max_socket_id.fetchAdd(1, .monotonic) + 1;
+        opts.ipv6 = ctx.ipv6;
+        opts.linger.store(if (ctx.blocky) -1 else 0, .monotonic);
+        opts.zero_copy = ctx.zero_copy;
+
+        self.* = .{
+            .own = .{ .object = .{ .ctx = ctx, .tid = tid, .kind = .socket }, .options = opts },
+            .mailbox = undefined,
+            .variant = variant,
+        };
+        try self.mailbox.init(ctx.allocator);
+        switch (self.variant) {
+            inline else => |*v| if (@hasDecl(@TypeOf(v.*), "initOptions")) v.initOptions(&self.own.options),
+        }
+        return self;
+    }
+
+    fn destroy(self: *SocketBase) void {
+        const a = self.allocator();
+        switch (self.variant) {
+            inline else => |*v| if (@hasDecl(@TypeOf(v.*), "deinit")) v.deinit(a),
+        }
+        self.mailbox.deinit();
+        self.pipes.deinit(a);
+        for (self.inprocs.items) |i| a.free(i.uri);
+        self.inprocs.deinit(a);
+        self.last_endpoint.deinit(a);
+        self.own.deinit();
+        a.destroy(self);
+    }
+
+    pub fn checkTag(self: *const SocketBase) bool {
+        return self.tag == tag_good;
+    }
+
+    // --- public API ---------------------------------------------------------
+
+    pub fn setsockopt(self: *SocketBase, option: c_int, optval: []const u8) err.Error!void {
+        if (self.ctx_terminated) return error.Term;
+        // Socket-type specific options first.
+        const handled = switch (self.variant) {
+            inline else => |*v| if (@hasDecl(@TypeOf(v.*), "xsetsockopt")) try v.xsetsockopt(self, option, optval) else false,
+        };
+        if (handled) return;
+        try self.own.options.setsockopt(option, optval);
+        if (option == c.ZMQ_SNDHWM or option == c.ZMQ_RCVHWM) {
+            const o = &self.own.options;
+            for (self.pipes.items) |p| {
+                p.setHwms(o.rcvhwm, o.sndhwm);
+                p.sendHwmsToPeer(o.sndhwm, o.rcvhwm);
+            }
+        }
+    }
+
+    pub fn getsockopt(self: *SocketBase, option: c_int, optval: []u8, optvallen: *usize) err.Error!void {
+        if (self.ctx_terminated) return error.Term;
+        switch (option) {
+            c.ZMQ_RCVMORE => return options_.putInt(optval, optvallen, @intFromBool(self.rcvmore)),
+            c.ZMQ_FD => return options_.putInt(optval, optvallen, self.mailbox.getFd()),
+            c.ZMQ_EVENTS => {
+                try self.processCommands(0, false);
+                var events: i32 = 0;
+                if (self.hasOut()) events |= c.ZMQ_POLLOUT;
+                if (self.hasIn()) events |= c.ZMQ_POLLIN;
+                return options_.putInt(optval, optvallen, events);
+            },
+            c.ZMQ_LAST_ENDPOINT => return options_.putString(optval, optvallen, self.last_endpoint.items),
+            c.ZMQ_THREAD_SAFE => return options_.putInt(optval, optvallen, 0),
+            else => return self.own.options.getsockopt(option, optval, optvallen),
+        }
+    }
+
+    const Protocol = enum { inproc, tcp, ipc };
+
+    fn parseUri(uri: []const u8) err.Error!struct { protocol: Protocol, address: []const u8 } {
+        const sep = std.mem.indexOf(u8, uri, "://") orelse return error.Inval;
+        const protocol = uri[0..sep];
+        const address = uri[sep + 3 ..];
+        if (protocol.len == 0 or address.len == 0) return error.Inval;
+        const p = std.meta.stringToEnum(Protocol, protocol) orelse return error.ProtoNoSupport;
+        // TODO(phase 4): tcp and ipc transports.
+        if (p != .inproc) return error.ProtoNoSupport;
+        return .{ .protocol = p, .address = address };
+    }
+
+    pub fn bind(self: *SocketBase, uri: []const u8) err.Error!void {
+        if (self.ctx_terminated) return error.Term;
+        try self.processCommands(0, false);
+        _ = try parseUri(uri);
+
+        const ctx = self.own.object.ctx;
+        try ctx.registerEndpoint(uri, .{ .socket = self, .options = self.own.options });
+        ctx.connectPending(uri, self);
+        try self.setLastEndpoint(uri);
+        self.own.options.connected = true;
+    }
+
+    pub fn connect(self: *SocketBase, uri: []const u8) err.Error!void {
+        if (self.ctx_terminated) return error.Term;
+        try self.processCommands(0, false);
+        _ = try parseUri(uri);
+        try self.connectInproc(uri);
+    }
+
+    fn connectInproc(self: *SocketBase, uri: []const u8) err.Error!void {
+        const ctx = self.own.object.ctx;
+        const opts = &self.own.options;
+        const peer = ctx.findEndpoint(uri);
+
+        // The total HWM of an inproc connection is the sum of both sides'.
+        var sndhwm = opts.sndhwm;
+        var rcvhwm = opts.rcvhwm;
+        if (peer) |p| {
+            sndhwm = if (opts.sndhwm != 0 and p.options.rcvhwm != 0) opts.sndhwm + p.options.rcvhwm else 0;
+            rcvhwm = if (opts.rcvhwm != 0 and p.options.sndhwm != 0) opts.rcvhwm + p.options.sndhwm else 0;
+        }
+
+        const conflate = opts.effectiveConflate();
+        const peer_object: *Object = if (peer) |p| &p.socket.own.object else &self.own.object;
+        const pipes = try Pipe.createPair(
+            .{ &self.own.object, peer_object },
+            .{ if (conflate) -1 else sndhwm, if (conflate) -1 else rcvhwm },
+            .{ conflate, conflate },
+        );
+
+        if (peer) |p| {
+            if (!conflate) {
+                pipes[0].setHwmsBoost(p.options.sndhwm, p.options.rcvhwm);
+                pipes[1].setHwmsBoost(opts.sndhwm, opts.rcvhwm);
+            }
+            if (p.options.recv_routing_id) pipe_.sendRoutingId(pipes[0], opts);
+            if (opts.recv_routing_id) pipe_.sendRoutingId(pipes[1], &p.options);
+            // findEndpoint already incremented the peer's seqnum.
+            self.own.object.sendBind(&p.socket.own, pipes[1], false);
+        } else {
+            if (!conflate) {
+                // Provisional; the bind side resets these when it connects.
+                const defaults: Options = .{};
+                pipes[0].setHwmsBoost(defaults.sndhwm, defaults.rcvhwm);
+                pipes[1].setHwmsBoost(opts.sndhwm, opts.rcvhwm);
+            }
+            // The bind side decides later whether it wants the routing id.
+            pipe_.sendRoutingId(pipes[0], opts);
+            try ctx.pendConnection(uri, .{ .socket = self, .options = self.own.options }, pipes);
+        }
+
+        try self.attachPipe(pipes[0], false, true);
+        try self.rememberInproc(uri, pipes[0]);
+        try self.setLastEndpoint(uri);
+        self.own.options.connected = true;
+    }
+
+    fn rememberInproc(self: *SocketBase, uri: []const u8, pipe: *Pipe) error{NoMem}!void {
+        const a = self.allocator();
+        const owned = a.dupe(u8, uri) catch return error.NoMem;
+        self.inprocs.append(a, .{ .uri = owned, .pipe = pipe }) catch {
+            a.free(owned);
+            return error.NoMem;
+        };
+    }
+
+    /// zmq_unbind / zmq_disconnect. For inproc, unbinding only stops new
+    /// connections; disconnecting terminates the pipes of our connects to
+    /// `uri`, after the peer has read what is already queued.
+    pub fn termEndpoint(self: *SocketBase, uri: []const u8) err.Error!void {
+        if (self.ctx_terminated) return error.Term;
+        // Commands may still hold pipes we're about to terminate.
+        try self.processCommands(0, false);
+        const parsed = try parseUri(uri);
+        std.debug.assert(parsed.protocol == .inproc);
+
+        if (self.own.object.ctx.unregisterEndpoint(uri, self)) |_| return else |_| {}
+
+        var found = false;
+        var i: usize = 0;
+        while (i < self.inprocs.items.len) {
+            const entry = self.inprocs.items[i];
+            if (!std.mem.eql(u8, entry.uri, uri)) {
+                i += 1;
+                continue;
+            }
+            found = true;
+            _ = self.inprocs.orderedRemove(i);
+            self.allocator().free(entry.uri);
+            entry.pipe.terminate(true);
+        }
+        if (!found) return error.NoEnt;
+    }
+
+    fn forgetInproc(self: *SocketBase, pipe: *Pipe) void {
+        for (self.inprocs.items, 0..) |entry, i| {
+            if (entry.pipe != pipe) continue;
+            self.allocator().free(entry.uri);
+            _ = self.inprocs.orderedRemove(i);
+            return;
+        }
+    }
+
+    fn setLastEndpoint(self: *SocketBase, uri: []const u8) error{NoMem}!void {
+        self.last_endpoint.clearRetainingCapacity();
+        self.last_endpoint.appendSlice(self.allocator(), uri) catch return error.NoMem;
+    }
+
+    /// Sends `msg`. On success the message is reset to empty.
+    pub fn send(self: *SocketBase, msg: *Msg, flags: c_int) err.Error!void {
+        if (self.ctx_terminated) return error.Term;
+        if (!msg.check()) return error.Fault;
+
+        try self.processCommands(0, true);
+
+        msg.resetFlags(Flags.more);
+        if (flags & c.ZMQ_SNDMORE != 0) msg.setFlags(Flags.more);
+        msg.resetMetadata();
+
+        const nonblocking = flags & c.ZMQ_DONTWAIT != 0 or self.own.options.sndtimeo == 0;
+        if (self.xsend(msg)) |_| {
+            return;
+        } else |e| switch (e) {
+            // An interrupted multipart message is silently dropped
+            // when blocking (libzmq's -2 convention).
+            error.Dropped => {
+                if (!nonblocking) {
+                    msg.close() catch unreachable;
+                    msg.init();
+                    return;
+                }
+                return error.Again;
+            },
+            error.Again => if (nonblocking) return error.Again,
+            else => |other| return other,
+        }
+
+        // Block until the message is sent or the timeout expires.
+        var timeout = self.own.options.sndtimeo;
+        const end = if (timeout < 0) 0 else clock.nowMs() + @as(u64, @intCast(timeout));
+        while (true) {
+            try self.processCommands(timeout, false);
+            if (self.xsend(msg)) |_| return else |e| switch (e) {
+                error.Again, error.Dropped => {},
+                else => |other| return other,
+            }
+            if (timeout > 0) {
+                const now = clock.nowMs();
+                if (now >= end) return error.Again;
+                timeout = @intCast(end - now);
+            }
+        }
+    }
+
+    /// Receives into `msg` (an initialised message, whose content is released).
+    pub fn recv(self: *SocketBase, msg: *Msg, flags: c_int) err.Error!void {
+        if (self.ctx_terminated) return error.Term;
+        if (!msg.check()) return error.Fault;
+
+        // Process commands now and then even when messages keep coming,
+        // so that e.g. pipe termination is not starved.
+        self.ticks += 1;
+        if (self.ticks == inbound_poll_rate) {
+            try self.processCommands(0, false);
+            self.ticks = 0;
+        }
+
+        if (self.xrecv(msg)) |_| {
+            self.extractFlags(msg);
+            return;
+        } else |e| if (e != error.Again) return e;
+
+        if (flags & c.ZMQ_DONTWAIT != 0 or self.own.options.rcvtimeo == 0) {
+            try self.processCommands(0, false);
+            self.ticks = 0;
+            try self.xrecv(msg);
+            self.extractFlags(msg);
+            return;
+        }
+
+        var timeout = self.own.options.rcvtimeo;
+        const end = if (timeout < 0) 0 else clock.nowMs() + @as(u64, @intCast(timeout));
+        // Don't block on the first pass if we haven't checked commands lately.
+        var block = self.ticks != 0;
+        while (true) {
+            try self.processCommands(if (block) timeout else 0, false);
+            if (self.xrecv(msg)) |_| {
+                self.ticks = 0;
+                break;
+            } else |e| if (e != error.Again) return e;
+            block = true;
+            if (timeout > 0) {
+                const now = clock.nowMs();
+                if (now >= end) return error.Again;
+                timeout = @intCast(end - now);
+            }
+        }
+        self.extractFlags(msg);
+    }
+
+    fn extractFlags(self: *SocketBase, msg: *const Msg) void {
+        std.debug.assert(!msg.isRoutingId() or self.own.options.recv_routing_id);
+        self.rcvmore = msg.hasMore();
+    }
+
+    /// zmq_close: hand the socket to the reaper, which finishes termination
+    /// asynchronously.
+    pub fn close(self: *SocketBase) void {
+        self.tag = tag_bad;
+        self.own.object.sendReap(self);
+    }
+
+    pub fn hasIn(self: *SocketBase) bool {
+        return switch (self.variant) {
+            inline else => |*v| v.xhasIn(self),
+        };
+    }
+
+    pub fn hasOut(self: *SocketBase) bool {
+        return switch (self.variant) {
+            inline else => |*v| v.xhasOut(self),
+        };
+    }
+
+    fn xsend(self: *SocketBase, msg: *Msg) XError!void {
+        return switch (self.variant) {
+            inline else => |*v| v.xsend(self, msg),
+        };
+    }
+
+    fn xrecv(self: *SocketBase, msg: *Msg) err.Error!void {
+        const result = switch (self.variant) {
+            inline else => |*v| v.xrecv(self, msg),
+        };
+        result catch |e| return switch (e) {
+            error.Dropped => unreachable, // only produced on send
+            else => |other| other,
+        };
+    }
+
+    /// Errors returned by socket-type send/recv hooks.
+    pub const XError = err.Error || error{Dropped};
+
+    // --- pipes --------------------------------------------------------------
+
+    pub fn attachPipe(self: *SocketBase, pipe: *Pipe, subscribe_to_all: bool, locally_initiated: bool) error{NoMem}!void {
+        pipe.setEventSink(self);
+        self.pipes.append(self.allocator(), pipe) catch return error.NoMem;
+        switch (self.variant) {
+            inline else => |*v| try v.xattachPipe(self, pipe, subscribe_to_all, locally_initiated),
+        }
+        // A pipe attached during termination is terminated right away.
+        if (self.own.isTerminating()) {
+            self.own.registerTermAcks(1);
+            pipe.terminate(false);
+        }
+    }
+
+    pub fn readActivated(self: *SocketBase, pipe: *Pipe) void {
+        switch (self.variant) {
+            inline else => |*v| v.xreadActivated(self, pipe),
+        }
+    }
+
+    pub fn writeActivated(self: *SocketBase, pipe: *Pipe) void {
+        switch (self.variant) {
+            inline else => |*v| v.xwriteActivated(self, pipe),
+        }
+    }
+
+    pub fn pipeTerminated(self: *SocketBase, pipe: *Pipe) void {
+        switch (self.variant) {
+            inline else => |*v| v.xpipeTerminated(self, pipe),
+        }
+        self.forgetInproc(pipe);
+        if (std.mem.indexOfScalar(*Pipe, self.pipes.items, pipe)) |i| _ = self.pipes.swapRemove(i);
+        if (self.own.isTerminating()) self.own.unregisterTermAck();
+    }
+
+    // --- commands -----------------------------------------------------------
+
+    pub fn processCommands(self: *SocketBase, timeout: i32, throttle: bool) err.Error!void {
+        if (timeout == 0 and throttle) {
+            // Checking the mailbox costs a syscall when it is idle; on the
+            // send fast path do it at most once per max_command_delay_us.
+            const now = clock.nowUs();
+            if (now >= self.last_command_us and now - self.last_command_us <= max_command_delay_us) return;
+            self.last_command_us = now;
+        }
+
+        // Wait (up to `timeout`) for the first command, then drain the rest.
+        var first = true;
+        while (true) : (first = false) {
+            if (self.mailbox.recv(if (first) timeout else 0)) |cmd| {
+                cmd.destination.processCommand(cmd);
+            } else |e| switch (e) {
+                error.Intr => if (first) return error.Intr,
+                error.Again => break,
+                else => unreachable,
+            }
+        }
+        if (self.ctx_terminated) return error.Term;
+    }
+
+    pub fn processCommand(self: *SocketBase, cmd: Command) void {
+        switch (cmd.args) {
+            .stop => self.ctx_terminated = true,
+            .bind => |pipe| {
+                self.attachPipe(pipe, false, false) catch @panic("out of memory");
+                self.own.processSeqnum();
+            },
+            .inproc_connected => self.own.processSeqnum(),
+            .own => |child| {
+                self.own.processOwn(child);
+                self.own.processSeqnum();
+            },
+            .term_req => |child| self.own.processTermReq(child),
+            .term => |linger| self.processTerm(linger),
+            .term_ack => self.own.processTermAck(),
+            else => unreachable,
+        }
+    }
+
+    pub fn processTerm(self: *SocketBase, linger: i32) void {
+        // Nobody can connect to us any more.
+        self.own.object.ctx.unregisterEndpoints(self);
+        // Ask all pipes to terminate and wait for their acks.
+        for (self.pipes.items) |p| p.terminate(false);
+        self.own.registerTermAcks(@intCast(self.pipes.items.len));
+        self.own.processTerm(linger);
+    }
+
+    // --- reaper side --------------------------------------------------------
+
+    const poll_sink_vtable: Poller.Sink.VTable = .{ .inEvent = inEventThunk };
+
+    fn inEventThunk(ptr: *anyopaque) void {
+        const self: *SocketBase = @ptrCast(@alignCast(ptr));
+        self.inEvent();
+    }
+
+    /// Called in the reaper thread: watch our mailbox from there and start
+    /// terminating.
+    pub fn startReaping(self: *SocketBase, poller: *Poller) void {
+        self.poller = poller;
+        self.handle = poller.addFd(self.mailbox.getFd(), .{ .ptr = self, .vtable = &poll_sink_vtable }) catch @panic("out of memory");
+        poller.setPollin(self.handle.?);
+        self.own.terminate();
+        self.checkDestroy();
+    }
+
+    fn inEvent(self: *SocketBase) void {
+        self.processCommands(0, false) catch {};
+        self.checkDestroy();
+    }
+
+    fn checkDestroy(self: *SocketBase) void {
+        if (!self.destroyed) return;
+        self.poller.?.rmFd(self.handle.?);
+        const ctx = self.own.object.ctx;
+        ctx.destroySocket(self);
+        self.own.object.sendReaped();
+        self.destroy();
+    }
+};

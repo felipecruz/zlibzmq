@@ -1,0 +1,64 @@
+name: Release
+
+# Push a tag matching build.zig.zon's version, e.g. `git tag v0.1.0 && git push origin v0.1.0`.
+# Releases are always marked as pre-releases: zlibzmq is an experiment.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.0
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    # macOS runner: from there both the macOS and the Linux targets build
+    # (Linux -> macOS linking is untested).
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+
+      - name: Check the tag matches build.zig.zon
+        run: |
+          version=$(sed -n 's/^ *\.version = "\(.*\)",/\1/p' build.zig.zon)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match build.zig.zon version $version"
+            exit 1
+          fi
+
+      - name: Build release archives
+        run: |
+          mkdir dist
+          for target in x86_64-linux-gnu aarch64-linux-gnu x86_64-macos aarch64-macos; do
+            name="zlibzmq-$GITHUB_REF_NAME-$target"
+            zig build -Dtarget=$target -Doptimize=ReleaseSafe --prefix "stage/$name"
+            rm -rf "stage/$name/bin"   # the C example is not part of the package
+            cp README.md LICENSE "stage/$name/"
+            tar -C stage -czf "dist/$name.tar.gz" "$name"
+          done
+          (cd dist && shasum -a 256 *.tar.gz > SHA256SUMS)
+
+      - name: Publish GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --title "zlibzmq $GITHUB_REF_NAME" \
+            --notes "Experimental port of libzmq to Zig. **Do not use in critical systems.** See README.md for status.
+
+          Archives contain libzmq (static and shared, ABI-compatible with libzmq 4.3.x for the implemented API), zmq.h and zmq_utils.h. Built with Zig $ZIG_VERSION, ReleaseSafe."

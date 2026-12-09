@@ -50,6 +50,7 @@ for details and the list of conformance tests that pass.
 | Draft API (`-Ddraft=true`) | ✅ | ⚠️ passes locally, not run in CI | — |
 | ThreadSanitizer | ✅ | ✅ | — |
 | Wire interop with C libzmq | ✅ 4.3.5 (Ubuntu package) | ✅ 4.3.5 (Homebrew) | — |
+| pyzmq 27.3 test suite | ✅ | ✅ | — |
 
 | Feature | Status |
 |---|---|
@@ -79,6 +80,8 @@ zig build interop               # wire interop matrix against a reference C libz
                                 #   (-Dref-libzmq=<prefix>; default Homebrew on macOS, pkg-config elsewhere)
 zig build fuzz                  # upstream fuzz tests over a generated corpus
                                 #   (-Dfuzz-cases=N -Dfuzz-seed=S for longer runs)
+zig build pyzmq                 # build pyzmq against zlibzmq and run its test suite
+                                #   (needs python3 and network; PYZMQ_REF=<tag> to pick a release)
 zig build -Dtarget=x86_64-linux-gnu   # cross-compile
 ```
 
@@ -90,6 +93,7 @@ GitHub Actions (`.github/workflows/`):
   - lint;
   - build, unit tests, upstream conformance, fuzz tests, the C example and interop with
     the reference C libzmq on Linux and macOS (stable builds), plus `-Ddraft=true` on Linux;
+  - pyzmq's test suite against zlibzmq on Linux and macOS (stable builds);
   - ThreadSanitizer runs;
   - cross-compiles for x86_64/aarch64 Linux and macOS.
 - **`release.yml`** runs on a `v*` tag that matches `build.zig.zon`'s version. It runs
@@ -113,6 +117,7 @@ GitHub Actions (`.github/workflows/`):
 | `conformance/` | glue for building libzmq's test suite against this library |
 | `interop/` | wire interop harness run against a reference C libzmq |
 | `fuzz/` | corpus generator for the upstream fuzz tests |
+| `downstream/` | scripts that build and test bindings (pyzmq) against this library |
 | `docs/architecture.md` | overview and diagrams |
 
 ## License

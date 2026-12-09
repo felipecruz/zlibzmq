@@ -298,6 +298,18 @@ pub fn build(b: *std.Build) void {
     run_interop.expectExitCode(0);
     run_interop.has_side_effects = true;
     b.step("interop", "Run the wire interop matrix against the reference C libzmq (args: -- [scenario-filter])").dependOn(&run_interop.step);
+
+    // pyzmq built from source against the installed library, then its test
+    // suite (fetches pyzmq and its Python dependencies).
+    const run_pyzmq = b.addSystemCommand(&.{ "sh", "downstream/pyzmq.sh" });
+    run_pyzmq.setCwd(b.path("."));
+    run_pyzmq.addDirectoryArg(.{ .relative = .{ .base = .install_prefix } });
+    _ = run_pyzmq.addOutputDirectoryArg("pyzmq");
+    run_pyzmq.addPassthruArgs();
+    run_pyzmq.expectExitCode(0);
+    run_pyzmq.has_side_effects = true;
+    run_pyzmq.step.dependOn(b.getInstallStep());
+    b.step("pyzmq", "Build pyzmq against zlibzmq and run its test suite (args: -- [pytest args])").dependOn(&run_pyzmq.step);
 }
 
 fn interopExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, impl: []const u8) *std.Build.Step.Compile {

@@ -79,6 +79,10 @@ jobs:
       - name: Wire interop with the reference C libzmq
         # Homebrew's prefix (/opt/homebrew) on macOS, pkg-config on Linux.
         run: zig build interop -Ddraft=${{ matrix.draft }} --summary all
+      - name: pyzmq test suite against zlibzmq
+        # Draft builds would need the draft socket types (Phase 6).
+        if: ${{ !matrix.draft }}
+        run: zig build pyzmq --summary all
 
   tsan:
     name: tsan (${{ matrix.os }})

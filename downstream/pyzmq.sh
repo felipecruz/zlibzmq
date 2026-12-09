@@ -27,8 +27,10 @@ git -c advice.detachedHead=false clone -q --depth 1 --branch "$PYZMQ_REF" "$PYZM
 python3 -m venv venv
 venv/bin/python -m pip install -q --upgrade pip
 ZMQ_PREFIX=$prefix PYZMQ_NO_BUNDLE=ON venv/bin/python -m pip install -q ./src
-venv/bin/python -m pip install -q pytest pytest-asyncio pytest-timeout tornado
+venv/bin/python -m pip install -q pytest pytest-asyncio pytest-rerunfailures pytest-timeout tornado
 
+# pytest-rerunfailures honours pyzmq's @mark.flaky (e.g. test_retry_poll,
+# whose EINTR retry truncates its clock to whole seconds).
 # The tests must not run from the source tree: its unbuilt zmq/ package
 # would shadow the installed one.
 cp -R src/tests src/pytest.ini .

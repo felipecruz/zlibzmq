@@ -60,6 +60,12 @@ pub const XSub = struct {
         pipe.flush();
     }
 
+    /// Reconnected: the new peer needs all subscriptions again.
+    pub fn xhiccuped(self: *XSub, _: *SocketBase, pipe: *Pipe) void {
+        self.subscriptions.apply(pipe, sendSubscription) catch {};
+        pipe.flush();
+    }
+
     pub fn xreadActivated(self: *XSub, _: *SocketBase, pipe: *Pipe) void {
         self.fq.activated(pipe);
     }

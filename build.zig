@@ -4,45 +4,147 @@ const std = @import("std");
 /// Upstream libzmq tests (from `<libzmq>/tests`) that are expected to pass.
 /// `zig build conformance` runs all of them; grow this list as phases land.
 const conformance_tests = [_][]const u8{
-    "test_atomics",
-    "test_capabilities",
-    "test_base85",
-    "test_pair_inproc",
-    "test_reqrep_inproc",
-    "test_invalid_rep",
-    "test_msg_flags",
     "test_ancillaries",
-    "test_timeo",
-    "test_many_sockets",
-    "test_iov",
-    "test_hwm",
-    "test_sockopt_hwm",
-    "test_timers",
-    "test_inproc_connect",
+    "test_atomics",
+    "test_base85",
+    "test_bind_after_connect_tcp",
+    "test_bind_src_address",
+    "test_capabilities",
+    "test_conflate",
+    "test_connect_resolve",
+    "test_connect_rid",
+    "test_ctx_options",
+    "test_diffserv",
     "test_disconnect_inproc",
+    "test_filter_ipc",
+    "test_fork",
     "test_getsockopt_memset",
-    "test_pubsub",
+    "test_hwm",
+    "test_hwm_pubsub",
+    "test_immediate",
+    "test_inproc_connect",
+    "test_invalid_rep",
+    "test_iov",
+    "test_ipc_wildcard",
+    "test_issue_566",
+    "test_last_endpoint",
+    "test_many_sockets",
+    "test_metadata",
+    "test_mock_pub_sub",
+    "test_msg_ffn",
+    "test_msg_flags",
+    "test_pair_inproc",
+    "test_pair_ipc",
+    "test_pair_tcp",
+    "test_probe_router",
+    "test_proxy",
+    "test_proxy_hwm",
+    "test_proxy_single_socket",
+    "test_proxy_steerable",
+    "test_proxy_terminate",
     "test_pub_invert_matching",
+    "test_pubsub",
+    "test_rebind_ipc",
+    "test_reconnect_ivl",
+    "test_reconnect_options",
+    "test_req_correlate",
+    "test_req_relaxed",
+    "test_reqrep_device",
+    "test_reqrep_inproc",
+    "test_reqrep_ipc",
+    "test_reqrep_tcp",
+    "test_router_handover",
+    "test_router_mandatory",
+    "test_router_mandatory_hwm",
+    "test_security_gssapi",
+    "test_security_no_zap_handler",
+    "test_security_null",
+    "test_setsockopt",
+    "test_shutdown_stress",
+    "test_socket_null",
+    "test_sockopt_hwm",
+    "test_sodium",
+    "test_spec_dealer",
+    "test_spec_pushpull",
+    "test_spec_rep",
+    "test_spec_req",
+    "test_spec_router",
+    "test_srcfd",
+    "test_stream",
+    "test_stream_disconnect",
+    "test_stream_empty",
+    "test_stream_exceeds_buffer",
+    "test_stream_timeout",
+    "test_sub_forward",
+    "test_system",
+    "test_tcp_accept_filter",
+    "test_term_endpoint",
+    "test_timeo",
+    "test_timers",
+    "test_unbind_wildcard",
+    "test_xpub_manual",
     "test_xpub_nodrop",
+    "test_xpub_topic",
     "test_xpub_verbose",
     "test_xpub_welcome_msg",
-    "test_proxy_hwm",
+    "test_zmq_poll_fd",
 };
 
 /// Expected to pass only without -Ddraft=true: the draft build compiles in
-/// subtests that need later phases (TCP for test_ctx_options' zero-copy
-/// test, the thread-safe CLIENT socket for test_ctx_destroy's poller test).
+/// subtests of features not ported yet (CLIENT/SERVER/GATHER/SCATTER for
+/// test_heartbeats, test_use_fd and test_ctx_destroy; pipe stats for
+/// test_monitor).
 const conformance_tests_stable_only = [_][]const u8{
-    "test_ctx_options",
     "test_ctx_destroy",
+    "test_heartbeats",
+    "test_monitor",
+    "test_use_fd",
 };
 
 /// Expected to pass only with -Ddraft=true: tests of draft APIs that the
 /// stable build compiles out. test_poller is not here yet: it passes all
-/// but its CLIENT/SERVER and TCP subtests.
+/// but its CLIENT/SERVER subtests.
 const conformance_tests_draft_only = [_][]const u8{
-    "test_xsub_verbose",
+    "test_msg_init",
     "test_pubsub_topics_count",
+    "test_xpub_manual_last_value",
+    "test_xsub_verbose",
+    "test_zmq_ppoll_fd",
+    "test_zmq_ppoll_signals",
+};
+
+/// Upstream fuzz tests run by `zig build fuzz`. Built without a fuzzing
+/// engine they replay a corpus (see fuzz/corpus.c). The CURVE and WS
+/// fuzzers wait for Phase 5 and 6.
+const fuzz_tests = [_][]const u8{
+    "test_bind_fuzzer",
+    "test_bind_null_fuzzer",
+    "test_bind_stream_fuzzer",
+    "test_connect_fuzzer",
+    "test_connect_null_fuzzer",
+    "test_connect_stream_fuzzer",
+    "test_socket_options_fuzzer",
+    "test_z85_decode_fuzzer",
+};
+
+/// Linux only: abstract-namespace IPC (upstream marks it XFAIL elsewhere).
+const conformance_tests_linux_only = [_][]const u8{
+    "test_abstract_ipc",
+};
+
+/// Skipped under -Dtsan=true: ThreadSanitizer can't start threads after a
+/// fork of a multi-threaded process.
+const conformance_tests_no_tsan = [_][]const u8{
+    "test_fork",
+};
+
+/// Skipped under -Dtsan=true on macOS: test_blocking in test_hwm_pubsub needs
+/// the sender to get SNDHWM (2000) messages ahead of the reads it has been
+/// told about, which arrive once per 1 ms command-throttle window. A Debug
+/// TSan build on Apple silicon sends ~500 messages per window, so it never
+/// blocks. It passes without TSan and under TSan on Linux.
+const conformance_tests_no_tsan_macos = [_][]const u8{
+    "test_hwm_pubsub",
 };
 
 pub fn build(b: *std.Build) void {
@@ -119,13 +221,46 @@ pub fn build(b: *std.Build) void {
 
     // Upstream libzmq C++ tests linked against zlibzmq.
     const conformance_step = b.step("conformance", "Run upstream libzmq tests expected to pass");
-    const ct = Conformance{ .b = b, .target = target, .optimize = optimize, .lib = static_lib, .libzmq_dir = libzmq_dir, .draft = draft, .tsan = tsan };
-    for (conformance_tests) |name| conformance_step.dependOn(ct.run(name));
+    var ct = Conformance{ .b = b, .target = target, .optimize = optimize, .lib = static_lib, .libzmq_dir = libzmq_dir, .draft = draft, .tsan = tsan, .scratch = b.tmpPath() };
+    for (conformance_tests) |name| {
+        if (tsan and isOneOf(name, &conformance_tests_no_tsan)) continue;
+        if (tsan and target.result.os.tag == .macos and isOneOf(name, &conformance_tests_no_tsan_macos)) continue;
+        conformance_step.dependOn(ct.run(name));
+    }
     if (!draft) for (conformance_tests_stable_only) |name| conformance_step.dependOn(ct.run(name));
     if (draft) for (conformance_tests_draft_only) |name| conformance_step.dependOn(ct.run(name));
+    if (target.result.os.tag == .linux) for (conformance_tests_linux_only) |name| conformance_step.dependOn(ct.run(name));
     if (single_test) |name| {
-        const step = b.step("ct", "Run the upstream test named by -Dct");
-        step.dependOn(ct.run(name));
+        // A fresh chain, so `-Dct` runs only that test.
+        var one = ct;
+        one.last_run = null;
+        b.step("ct", "Run the upstream test named by -Dct").dependOn(one.run(name));
+    }
+
+    // Upstream fuzz tests replaying a corpus generated from fuzz/corpus.c:
+    // handcrafted ZMTP streams, endpoints, option values and Z85 strings,
+    // plus seeded mutations of them.
+    const fuzz_step = b.step("fuzz", "Run upstream fuzz tests over a generated corpus (-Dfuzz-cases, -Dfuzz-seed)");
+    const fuzz_cases = b.option(u32, "fuzz-cases", "Corpus size per fuzz target for `zig build fuzz` (default 32)") orelse 32;
+    const fuzz_seed = b.option(u64, "fuzz-seed", "Seed for the generated fuzz corpus (default 1)") orelse 1;
+    const corpus_mod = b.createModule(.{ .target = b.graph.host, .link_libc = true });
+    corpus_mod.addCSourceFile(.{ .file = b.path("fuzz/corpus.c"), .flags = &.{"-std=c99"} });
+    const corpus_gen = b.addRunArtifact(b.addExecutable(.{ .name = "fuzz-corpus", .root_module = corpus_mod }));
+    const corpus = corpus_gen.addOutputDirectoryArg("corpus");
+    corpus_gen.addArg(b.fmt("{d}", .{fuzz_cases}));
+    corpus_gen.addArg(b.fmt("{d}", .{fuzz_seed}));
+    // Upstream's test watchdog kills a run after 60 s and the network
+    // fuzzers sleep 0.5 s per input, so each process replays one shard.
+    const fuzz_shard_size = 80;
+    corpus_gen.addArg(b.fmt("{d}", .{fuzz_shard_size}));
+    var fz = Conformance{ .b = b, .target = target, .optimize = optimize, .lib = static_lib, .libzmq_dir = libzmq_dir, .draft = draft, .tsan = tsan };
+    for (fuzz_tests) |name| {
+        const fuzzer = fz.exe(name);
+        var shard: u32 = 0;
+        while (shard * fuzz_shard_size < @max(fuzz_cases, 1)) : (shard += 1) {
+            const label = b.fmt("fuzz {s} shard {d}", .{ name, shard });
+            fuzz_step.dependOn(fz.runExe(fuzzer, label, corpus.path(b, b.fmt("shard-{d}", .{shard}))));
+        }
     }
 
     // Lint: canonical formatting. In 0.17 `zig fmt` also flags deprecated
@@ -143,6 +278,39 @@ pub fn build(b: *std.Build) void {
     const run_reqrep = b.addRunArtifact(reqrep);
     run_reqrep.addPassthruArgs();
     b.step("example-reqrep", "Run the C REQ/REP example (args: -- [endpoint] [round-trips])").dependOn(&run_reqrep.step);
+
+    // Wire interop with the reference C libzmq: interop/interop.c built once
+    // per implementation; the zlibzmq build drives the matrix and spawns the
+    // other as the peer.
+    const ref_prefix = b.option([]const u8, "ref-libzmq", "Install prefix of the reference C libzmq for `zig build interop` (default: /opt/homebrew on macOS, pkg-config elsewhere)") orelse
+        if (target.result.os.tag == .macos) @as(?[]const u8, "/opt/homebrew") else null;
+    const interop_self = interopExe(b, target, optimize, "zlibzmq");
+    interop_self.root_module.linkLibrary(static_lib);
+    const interop_ref = interopExe(b, target, optimize, "libzmq");
+    if (ref_prefix) |prefix| {
+        interop_ref.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
+        interop_ref.root_module.addRPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
+    }
+    interop_ref.root_module.linkSystemLibrary("zmq", .{ .use_pkg_config = if (ref_prefix == null) .yes else .no });
+    const run_interop = b.addRunArtifact(interop_self);
+    run_interop.addArtifactArg(interop_ref);
+    run_interop.addPassthruArgs();
+    run_interop.expectExitCode(0);
+    run_interop.has_side_effects = true;
+    b.step("interop", "Run the wire interop matrix against the reference C libzmq (args: -- [scenario-filter])").dependOn(&run_interop.step);
+}
+
+fn interopExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, impl: []const u8) *std.Build.Step.Compile {
+    const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    mod.addCSourceFile(.{ .file = b.path("interop/interop.c"), .flags = &.{"-std=c99"} });
+    mod.addCMacro("INTEROP_IMPL", b.fmt("\"{s}\"", .{impl}));
+    mod.addIncludePath(b.path("include"));
+    return b.addExecutable(.{ .name = b.fmt("interop-{s}", .{impl}), .root_module = mod });
+}
+
+fn isOneOf(name: []const u8, names: []const []const u8) bool {
+    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
 }
 
 const Conformance = struct {
@@ -153,8 +321,22 @@ const Conformance = struct {
     libzmq_dir: []const u8,
     draft: bool,
     tsan: bool,
+    /// Working directory for test runs: upstream's make_random_ipc_endpoint
+    /// leaves tmpXXXXXX/ipc directories behind in it. On macOS, -Dtsan=true
+    /// binaries find the TSan runtime dylib through an rpath into the global
+    /// cache, which is relative when that cache is inside the project (as
+    /// setup-zig does in CI), so CI moves the global cache out.
+    scratch: ?std.Build.LazyPath = null,
+    /// The previous test's run step: tests run one at a time, because many
+    /// bind fixed ports (ENDPOINT_0 = tcp://127.0.0.1:5555). They still
+    /// compile in parallel.
+    last_run: ?*std.Build.Step = null,
 
-    fn run(self: Conformance, name: []const u8) *std.Build.Step {
+    fn run(self: *Conformance, name: []const u8) *std.Build.Step {
+        return self.runExe(self.exe(name), self.b.fmt("conformance {s}", .{name}), self.scratch);
+    }
+
+    fn exe(self: *Conformance, name: []const u8) *std.Build.Step.Compile {
         const b = self.b;
         const upstream = b.path(self.libzmq_dir);
         const mod = b.createModule(.{
@@ -181,10 +363,19 @@ const Conformance = struct {
         mod.addCSourceFile(.{ .file = upstream.path(b, b.fmt("tests/{s}.cpp", .{name})), .flags = cxx_flags });
         mod.linkLibrary(self.lib);
 
-        const exe = b.addExecutable(.{ .name = name, .root_module = mod });
-        const run_exe = b.addRunArtifact(exe);
-        run_exe.setName(b.fmt("conformance {s}", .{name}));
+        return b.addExecutable(.{ .name = name, .root_module = mod });
+    }
+
+    /// `cwd`: working directory for the run (scratch or a fuzz corpus shard).
+    fn runExe(self: *Conformance, artifact: *std.Build.Step.Compile, label: []const u8, cwd: ?std.Build.LazyPath) *std.Build.Step {
+        const run_exe = self.b.addRunArtifact(artifact);
+        run_exe.setName(label);
         run_exe.expectExitCode(0);
+        // Always run: a cached pass would hide flaky tests.
+        run_exe.has_side_effects = true;
+        if (cwd) |dir| run_exe.setCwd(dir);
+        if (self.last_run) |prev| run_exe.step.dependOn(prev);
+        self.last_run = &run_exe.step;
         return &run_exe.step;
     }
 };

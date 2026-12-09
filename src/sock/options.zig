@@ -2,12 +2,18 @@
 //! Socket options shared by all socket types (libzmq's options_t).
 //! Socket-type specific options are handled by each socket's `xsetsockopt`.
 //!
-//! TODO(phase 3): remaining options (TCP keepalive, security mechanisms,
-//! heartbeats, reconnect stop, ...).
+//! Options are copied by value into sessions, listeners and connecters when
+//! they are created (as libzmq does), so string options live in fixed-size
+//! buffers rather than on the heap.
 
 const std = @import("std");
 const c = @import("zmq_h");
 const err = @import("../core/err.zig");
+const TcpAddressMask = @import("../net/tcp_address.zig").TcpAddressMask;
+
+/// ZMQ_TCP_ACCEPT_FILTER entries kept (libzmq: unbounded). Options are
+/// copied by value, so the list is a fixed array.
+pub const max_accept_filters = 16;
 
 pub const Options = struct {
     sndhwm: i32 = 1000,
@@ -39,6 +45,58 @@ pub const Options = struct {
     /// SUB filters incoming messages by subscription; XSUB doesn't.
     filter: bool = false,
     invert_matching: bool = false,
+
+    // --- transport (Phase 4) ---
+    /// IP type-of-service / DSCP for TCP sockets.
+    tos: i32 = 0,
+    /// SO_PRIORITY (Linux).
+    priority: i32 = 0,
+    /// TCP connect timeout in ms (0 = OS default).
+    connect_timeout: i32 = 0,
+    /// TCP_USER_TIMEOUT in ms (Linux; 0 = OS default).
+    tcp_maxrt: i32 = 0,
+    /// ZMQ_RECONNECT_STOP_* flags.
+    reconnect_stop: i32 = 0,
+    /// -1 = leave the OS default.
+    tcp_keepalive: i32 = -1,
+    tcp_keepalive_cnt: i32 = -1,
+    tcp_keepalive_idle: i32 = -1,
+    tcp_keepalive_intvl: i32 = -1,
+    /// Security mechanism (only ZMQ_NULL until Phase 5).
+    mechanism: i32 = c.ZMQ_NULL,
+    as_server: bool = false,
+    /// Max time for the ZMTP handshake, in ms (0 = no limit).
+    handshake_ivl: i32 = 30000,
+    /// Heartbeat TTL sent in PINGs, in deciseconds.
+    heartbeat_ttl: u16 = 0,
+    heartbeat_interval: i32 = 0,
+    /// -1 = same as heartbeat_interval.
+    heartbeat_timeout: i32 = -1,
+    /// Listen on this pre-made socket instead of creating one.
+    use_fd: i32 = -1,
+    zap_domain: [255]u8 = undefined,
+    zap_domain_size: u8 = 0,
+    zap_enforce_domain: bool = false,
+    bound_device: [16]u8 = undefined,
+    bound_device_size: u8 = 0,
+    loopback_fastpath: bool = false,
+    in_batch_size: i32 = 8192,
+    out_batch_size: i32 = 8192,
+    /// ZMQ_STREAM: deliver empty messages on connect/disconnect.
+    raw_notify: bool = true,
+    /// ZMQ_ROUTER_NOTIFY flags.
+    router_notify: i32 = 0,
+    /// ZMQ_TCP_ACCEPT_FILTER: peers allowed to connect (none = everyone).
+    tcp_accept_filters: [max_accept_filters]TcpAddressMask = undefined,
+    tcp_accept_filter_count: u8 = 0,
+
+    pub fn zapDomain(self: *const Options) []const u8 {
+        return self.zap_domain[0..self.zap_domain_size];
+    }
+
+    pub fn boundDevice(self: *const Options) []const u8 {
+        return self.bound_device[0..self.bound_device_size];
+    }
 
     pub fn routingId(self: *const Options) []const u8 {
         return self.routing_id[0..self.routing_id_size];
@@ -83,6 +141,56 @@ pub const Options = struct {
             c.ZMQ_IPV6 => self.ipv6 = try boolInt(int) != 0,
             c.ZMQ_CONFLATE => self.conflate = try boolInt(int) != 0,
             c.ZMQ_INVERT_MATCHING => self.invert_matching = (int orelse return error.Inval) != 0,
+            c.ZMQ_TOS => self.tos = try nonNegative(int),
+            c.ZMQ_PRIORITY => self.priority = try nonNegative(int),
+            c.ZMQ_CONNECT_TIMEOUT => self.connect_timeout = try nonNegative(int),
+            c.ZMQ_TCP_MAXRT => self.tcp_maxrt = try nonNegative(int),
+            c.ZMQ_RECONNECT_STOP => self.reconnect_stop = int orelse return error.Inval,
+            c.ZMQ_TCP_KEEPALIVE => {
+                const v = int orelse return error.Inval;
+                if (v < -1 or v > 1) return error.Inval;
+                self.tcp_keepalive = v;
+            },
+            c.ZMQ_TCP_KEEPALIVE_CNT => self.tcp_keepalive_cnt = try atLeastMinusOne(int),
+            c.ZMQ_TCP_KEEPALIVE_IDLE => self.tcp_keepalive_idle = try atLeastMinusOne(int),
+            c.ZMQ_TCP_KEEPALIVE_INTVL => self.tcp_keepalive_intvl = try atLeastMinusOne(int),
+            c.ZMQ_IPV4ONLY => self.ipv6 = try boolInt(int) == 0,
+            c.ZMQ_HANDSHAKE_IVL => self.handshake_ivl = try nonNegative(int),
+            c.ZMQ_HEARTBEAT_IVL => self.heartbeat_interval = try nonNegative(int),
+            c.ZMQ_HEARTBEAT_TTL => {
+                // Milliseconds in, deciseconds on the wire.
+                const v = @divTrunc(int orelse return error.Inval, 100);
+                if (v < 0 or v > std.math.maxInt(u16)) return error.Inval;
+                self.heartbeat_ttl = @intCast(v);
+            },
+            c.ZMQ_HEARTBEAT_TIMEOUT => self.heartbeat_timeout = try nonNegative(int),
+            c.ZMQ_USE_FD => self.use_fd = try atLeastMinusOne(int),
+            c.ZMQ_ZAP_DOMAIN => {
+                if (optval.len == 0 or optval.len > self.zap_domain.len) return error.Inval;
+                @memcpy(self.zap_domain[0..optval.len], optval);
+                self.zap_domain_size = @intCast(optval.len);
+            },
+            c.ZMQ_ZAP_ENFORCE_DOMAIN => self.zap_enforce_domain = (int orelse return error.Inval) != 0,
+            c.ZMQ_BINDTODEVICE => {
+                if (optval.len > self.bound_device.len) return error.Inval;
+                @memcpy(self.bound_device[0..optval.len], optval);
+                self.bound_device_size = @intCast(optval.len);
+            },
+            c.ZMQ_LOOPBACK_FASTPATH => self.loopback_fastpath = (int orelse return error.Inval) != 0,
+            c.ZMQ_TCP_ACCEPT_FILTER => {
+                if (optval.len == 0) {
+                    self.tcp_accept_filter_count = 0;
+                    return;
+                }
+                if (optval.len > 255) return error.Inval;
+                if (self.tcp_accept_filter_count == max_accept_filters) return error.NoMem;
+                var mask: TcpAddressMask = .{};
+                try mask.resolve(optval, self.ipv6);
+                self.tcp_accept_filters[self.tcp_accept_filter_count] = mask;
+                self.tcp_accept_filter_count += 1;
+            },
+            c.ZMQ_IN_BATCH_SIZE => self.in_batch_size = try positive(int),
+            c.ZMQ_OUT_BATCH_SIZE => self.out_batch_size = try positive(int),
             else => return error.Inval,
         }
     }
@@ -107,6 +215,28 @@ pub const Options = struct {
             c.ZMQ_CONFLATE => return putInt(optval, optvallen, @intFromBool(self.conflate)),
             c.ZMQ_TYPE => return putInt(optval, optvallen, self.type),
             c.ZMQ_INVERT_MATCHING => return putInt(optval, optvallen, @intFromBool(self.invert_matching)),
+            c.ZMQ_TOS => return putInt(optval, optvallen, self.tos),
+            c.ZMQ_PRIORITY => return putInt(optval, optvallen, self.priority),
+            c.ZMQ_CONNECT_TIMEOUT => return putInt(optval, optvallen, self.connect_timeout),
+            c.ZMQ_TCP_MAXRT => return putInt(optval, optvallen, self.tcp_maxrt),
+            c.ZMQ_RECONNECT_STOP => return putInt(optval, optvallen, self.reconnect_stop),
+            c.ZMQ_TCP_KEEPALIVE => return putInt(optval, optvallen, self.tcp_keepalive),
+            c.ZMQ_TCP_KEEPALIVE_CNT => return putInt(optval, optvallen, self.tcp_keepalive_cnt),
+            c.ZMQ_TCP_KEEPALIVE_IDLE => return putInt(optval, optvallen, self.tcp_keepalive_idle),
+            c.ZMQ_TCP_KEEPALIVE_INTVL => return putInt(optval, optvallen, self.tcp_keepalive_intvl),
+            c.ZMQ_IPV4ONLY => return putInt(optval, optvallen, @intFromBool(!self.ipv6)),
+            c.ZMQ_MECHANISM => return putInt(optval, optvallen, self.mechanism),
+            c.ZMQ_HANDSHAKE_IVL => return putInt(optval, optvallen, self.handshake_ivl),
+            c.ZMQ_HEARTBEAT_IVL => return putInt(optval, optvallen, self.heartbeat_interval),
+            c.ZMQ_HEARTBEAT_TTL => return putInt(optval, optvallen, @as(i32, self.heartbeat_ttl) * 100),
+            c.ZMQ_HEARTBEAT_TIMEOUT => return putInt(optval, optvallen, self.heartbeat_timeout),
+            c.ZMQ_USE_FD => return putInt(optval, optvallen, self.use_fd),
+            c.ZMQ_ZAP_DOMAIN => return putString(optval, optvallen, self.zapDomain()),
+            c.ZMQ_ZAP_ENFORCE_DOMAIN => return putInt(optval, optvallen, @intFromBool(self.zap_enforce_domain)),
+            c.ZMQ_BINDTODEVICE => return putString(optval, optvallen, self.boundDevice()),
+            c.ZMQ_LOOPBACK_FASTPATH => return putInt(optval, optvallen, @intFromBool(self.loopback_fastpath)),
+            c.ZMQ_IN_BATCH_SIZE => return putInt(optval, optvallen, self.in_batch_size),
+            c.ZMQ_OUT_BATCH_SIZE => return putInt(optval, optvallen, self.out_batch_size),
             else => return error.Inval,
         }
     }
@@ -115,6 +245,12 @@ pub const Options = struct {
 fn nonNegative(v: ?i32) err.Error!i32 {
     const x = v orelse return error.Inval;
     if (x < 0) return error.Inval;
+    return x;
+}
+
+fn positive(v: ?i32) err.Error!i32 {
+    const x = v orelse return error.Inval;
+    if (x <= 0) return error.Inval;
     return x;
 }
 

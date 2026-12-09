@@ -32,13 +32,34 @@ with modern tooling.
 
 ## Status
 
-The port is at the end of Phase 3 of 8. Inproc transport works, with the PAIR, DEALER,
-ROUTER, REQ, REP, PUSH, PULL, PUB, SUB, XPUB and XSUB socket types, plus `zmq_poll`,
-`zmq_poller`, `zmq_timers`, `zmq_proxy` and the socket monitor. TCP, IPC and security are
-not implemented yet. See [PLAN.md](PLAN.md#9-status) for details and the list of
-conformance tests that pass.
+Phases 0–4 of 8 are done. The inproc, TCP and IPC transports work, speaking ZMTP 1.0 to
+3.1 with the NULL security mechanism (and ZAP), with the PAIR, DEALER, ROUTER, REQ, REP, PUSH,
+PULL, PUB, SUB, XPUB, XSUB and STREAM socket types, plus `zmq_poll`, `zmq_poller`, `zmq_timers`,
+`zmq_proxy` and the socket monitor. 88 of libzmq's own tests pass against it, and every
+socket pair interoperates over TCP and IPC with the reference C libzmq in both directions. PLAIN and CURVE
+security, and the draft socket types, are not implemented yet. See [PLAN.md](PLAN.md#9-status)
+for details and the list of conformance tests that pass.
 
-Platforms: macOS (kqueue) and Linux (epoll). Windows is out of scope for now.
+### Compatibility
+
+| | Linux (epoll) | macOS (kqueue) | Windows |
+|---|---|---|---|
+| x86_64 | ✅ tested in CI | 🔨 cross-compiled | ❌ out of scope |
+| aarch64 | 🔨 cross-compiled | ✅ tested in CI | ❌ out of scope |
+| Stable API (`-Ddraft=false`) | ✅ | ✅ | — |
+| Draft API (`-Ddraft=true`) | ✅ | ⚠️ passes locally, not run in CI | — |
+| ThreadSanitizer | ✅ | ✅ | — |
+| Wire interop with C libzmq | ✅ 4.3.5 (Ubuntu package) | ✅ 4.3.5 (Homebrew) | — |
+
+| Feature | Status |
+|---|---|
+| Transports | ✅ `inproc`, `tcp` (IPv4/IPv6), `ipc` · ❌ `pgm`, `epgm`, `tipc`, `vmci`, `udp`, `ws` |
+| ZMTP | ✅ 1.0, 2.0, 3.0, 3.1 |
+| Security | ✅ NULL + ZAP · ❌ PLAIN, CURVE (Phase 5) |
+| Socket types | ✅ PAIR, REQ, REP, DEALER, ROUTER, PUB, SUB, XPUB, XSUB, PUSH, PULL, STREAM · ❌ draft types (Phase 6) |
+| Zig | 0.17.0 |
+
+✅ tested in CI · 🔨 compiles only · ⚠️ partial coverage · ❌ not supported
 
 ## Building
 
@@ -54,6 +75,10 @@ zig build ct -Dct=test_hwm      # build and run any single upstream test
 zig build lint                  # formatting (fix with: zig fmt src build.zig)
 zig build test -Dtsan=true      # any step above can run under ThreadSanitizer
 zig build example-reqrep        # C example linked through the ABI
+zig build interop               # wire interop matrix against a reference C libzmq
+                                #   (-Dref-libzmq=<prefix>; default Homebrew on macOS, pkg-config elsewhere)
+zig build fuzz                  # upstream fuzz tests over a generated corpus
+                                #   (-Dfuzz-cases=N -Dfuzz-seed=S for longer runs)
 zig build -Dtarget=x86_64-linux-gnu   # cross-compile
 ```
 
@@ -63,8 +88,8 @@ GitHub Actions (`.github/workflows/`):
 
 - **`ci.yml`** runs on pushes to `main` and on PRs:
   - lint;
-  - build, unit tests, upstream conformance and the C example on Linux and macOS, in
-    both stable and `-Ddraft=true` builds;
+  - build, unit tests, upstream conformance, fuzz tests, the C example and interop with
+    the reference C libzmq on Linux and macOS (stable builds), plus `-Ddraft=true` on Linux;
   - ThreadSanitizer runs;
   - cross-compiles for x86_64/aarch64 Linux and macOS.
 - **`release.yml`** runs on a `v*` tag that matches `build.zig.zon`'s version. It runs
@@ -84,7 +109,10 @@ GitHub Actions (`.github/workflows/`):
 | `src/core/` | messages, lock-free queues, mailboxes, errors |
 | `src/poll/` | io-thread reactor; `zmq_poll`, `zmq_poller`, `zmq_timers` |
 | `src/proxy.zig`, `src/os/` | `zmq_proxy`; libc wrappers |
+| `src/net/`, `src/io/`, `src/zmtp/` | TCP/IPC addresses and sockets; listeners, connecters, sessions, the stream engine; ZMTP codecs and mechanisms |
 | `conformance/` | glue for building libzmq's test suite against this library |
+| `interop/` | wire interop harness run against a reference C libzmq |
+| `fuzz/` | corpus generator for the upstream fuzz tests |
 | `docs/architecture.md` | overview and diagrams |
 
 ## License

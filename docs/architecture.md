@@ -16,6 +16,9 @@ Per-subsystem details, with more diagrams:
 | `src/sub/` | subscription tries for PUB/SUB (`trie`, `mtrie`, `radix_tree`) | [sub/README.md](../src/sub/README.md) |
 | `src/core/` | messages, lock-free queues, mailboxes, signalers, errors | [core/README.md](../src/core/README.md) |
 | `src/poll/` | kqueue/epoll reactor for io threads; `zmq_poll`, `zmq_poller`, `zmq_timers` for applications | [actor/README.md](../src/actor/README.md#poller) |
+| `src/io/` | network connections: sessions, stream engine (ZMTP/raw), listeners, connecters | [io/README.md](../src/io/README.md) |
+| `src/net/` | TCP/IPC addresses, name resolution, socket tuning | — |
+| `src/zmtp/` | ZMTP frame encoders/decoders, security mechanisms (NULL), ZAP client | — |
 | `src/proxy.zig` | `zmq_proxy` / `zmq_proxy_steerable` | — |
 | `src/os/` | thin libc wrappers (mutex, condvar, fds, background thread setup) | — |
 
@@ -29,7 +32,12 @@ flowchart TD
     capi --> ctx["actor/ctx.zig<br/>Ctx"]
     capi --> sb["sock/socket_base.zig<br/>SocketBase"]
     capi --> msg["core/msg.zig<br/>Msg"]
-    sb --> variants["sock/*.zig<br/>Pair, Dealer, Req, Router, Rep"]
+    sb --> variants["sock/*.zig<br/>Pair, Dealer, Req, Router, Rep, ..."]
+    sb --> io["io/*.zig<br/>Session, StreamEngine, Listener, Connecter"]
+    io --> pipe
+    io --> zmtp["zmtp/*.zig<br/>Encoder, Decoder, Mechanism"]
+    io --> net["net/*.zig<br/>TcpAddress, IpcAddress, tcp, ip"]
+    io --> poller
     variants --> lbfq["pipe/lb_fq.zig<br/>LoadBalancer, FairQueue"]
     lbfq --> pipe["pipe/pipe.zig<br/>Pipe"]
     sb --> pipe

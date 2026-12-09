@@ -435,16 +435,20 @@ pub fn zmq_socket_monitor_pipes_stats(s: ?*anyopaque) callconv(.c) c_int {
     return notImplemented(c_int);
 }
 pub fn zmq_socket_get_peer_state(s: ?*anyopaque, routing_id: ?*const anyopaque, routing_id_size: usize) callconv(.c) c_int {
-    _ = .{ s, routing_id, routing_id_size };
-    return notImplemented(c_int);
+    const socket = asSocket(s) orelse return fail(c_int, error.NotSock);
+    const id: []const u8 = if (routing_id) |p| @as([*]const u8, @ptrCast(p))[0..routing_id_size] else &.{};
+    return socket.getPeerState(id) catch |e| fail(c_int, e);
 }
 pub fn zmq_join(s: ?*anyopaque, group: [*c]const u8) callconv(.c) c_int {
-    _ = .{ s, group };
-    return notImplemented(c_int);
+    _ = group;
+    // RADIO/DISH are not ported; every socket here rejects groups.
+    _ = asSocket(s) orelse return fail(c_int, error.NotSock);
+    return fail(c_int, error.NotSup);
 }
 pub fn zmq_leave(s: ?*anyopaque, group: [*c]const u8) callconv(.c) c_int {
-    _ = .{ s, group };
-    return notImplemented(c_int);
+    _ = group;
+    _ = asSocket(s) orelse return fail(c_int, error.NotSock);
+    return fail(c_int, error.NotSup);
 }
 pub fn zmq_connect_peer(s: ?*anyopaque, addr: [*c]const u8) callconv(.c) u32 {
     _ = .{ s, addr };
@@ -972,4 +976,117 @@ test "proxy argument errors" {
     try expectErrno(c.EFAULT, zmq_proxy(null, null, null));
     var not_a_socket: u64 = 0;
     try expectErrno(c.ENOTSOCK, zmq_proxy(&not_a_socket, &not_a_socket, null));
+}
+
+fn lastEndpoint(s: ?*anyopaque, buf: []u8) ![:0]const u8 {
+    var len: usize = buf.len;
+    try std.testing.expectEqual(0, zmq_getsockopt(s, c.ZMQ_LAST_ENDPOINT, buf.ptr, &len));
+    return buf[0 .. len - 1 :0];
+}
+
+test "tcp: bind to a wildcard port, connect, round trip both ways, unbind" {
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const rep = zmq_socket(ctx, c.ZMQ_REP).?;
+    const req = zmq_socket(ctx, c.ZMQ_REQ).?;
+    defer _ = zmq_close(req);
+    defer _ = zmq_close(rep);
+    const linger: c_int = 0;
+    _ = zmq_setsockopt(req, c.ZMQ_LINGER, &linger, @sizeOf(c_int));
+    _ = zmq_setsockopt(rep, c.ZMQ_LINGER, &linger, @sizeOf(c_int));
+
+    try std.testing.expectEqual(0, zmq_bind(rep, "tcp://127.0.0.1:*"));
+    var buf: [256]u8 = undefined;
+    const endpoint = try lastEndpoint(rep, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, endpoint, "tcp://127.0.0.1:"));
+    try std.testing.expect(!std.mem.endsWith(u8, endpoint, ":0"));
+
+    try std.testing.expectEqual(0, zmq_connect(req, endpoint.ptr));
+    for (0..3) |_| {
+        try std.testing.expectEqual(5, sendStr(req, "hello", 0));
+        try expectRecv(rep, "hello");
+        try std.testing.expectEqual(5, sendStr(rep, "world", 0));
+        try expectRecv(req, "world");
+    }
+
+    try std.testing.expectEqual(0, zmq_unbind(rep, endpoint.ptr));
+    try expectErrno(c.ENOENT, zmq_unbind(rep, endpoint.ptr));
+    try std.testing.expectEqual(0, zmq_disconnect(req, endpoint.ptr));
+}
+
+test "tcp: invalid connect addresses" {
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const s = zmq_socket(ctx, c.ZMQ_DEALER).?;
+    defer _ = zmq_close(s);
+    try expectErrno(c.EINVAL, zmq_connect(s, "tcp://localhost:*"));
+    try expectErrno(c.EINVAL, zmq_connect(s, "tcp://localhost"));
+    try expectErrno(c.EPROTONOSUPPORT, zmq_connect(s, "foo://localhost:5555"));
+}
+
+test "ipc: multipart messages survive the trip" {
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const push = zmq_socket(ctx, c.ZMQ_PUSH).?;
+    const pull = zmq_socket(ctx, c.ZMQ_PULL).?;
+    defer _ = zmq_close(push);
+    defer _ = zmq_close(pull);
+
+    try std.testing.expectEqual(0, zmq_bind(pull, "ipc://*"));
+    var buf: [256]u8 = undefined;
+    const endpoint = try lastEndpoint(pull, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, endpoint, "ipc://"));
+    try std.testing.expectEqual(0, zmq_connect(push, endpoint.ptr));
+
+    // Larger than the 8 KiB batch buffers, to exercise zero-copy paths.
+    const big = try std.testing.allocator.alloc(u8, 100_000);
+    defer std.testing.allocator.free(big);
+    for (big, 0..) |*b, i| b.* = @truncate(i);
+    try std.testing.expectEqual(1, sendStr(push, "a", c.ZMQ_SNDMORE));
+    try std.testing.expectEqual(@as(c_int, @intCast(big.len)), zmq_send(push, big.ptr, big.len, 0));
+
+    try expectRecv(pull, "a");
+    var more: c_int = 0;
+    var more_len: usize = @sizeOf(c_int);
+    _ = zmq_getsockopt(pull, c.ZMQ_RCVMORE, &more, &more_len);
+    try std.testing.expectEqual(1, more);
+    const got = try std.testing.allocator.alloc(u8, big.len);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqual(@as(c_int, @intCast(big.len)), zmq_recv(pull, got.ptr, got.len, 0));
+    try std.testing.expectEqualSlices(u8, big, got);
+}
+
+test "stream: raw bytes with connect/disconnect notifications" {
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const server = zmq_socket(ctx, c.ZMQ_STREAM).?;
+    const client = zmq_socket(ctx, c.ZMQ_STREAM).?;
+    defer _ = zmq_close(server);
+    try std.testing.expectEqual(0, zmq_bind(server, "tcp://127.0.0.1:*"));
+    var buf: [256]u8 = undefined;
+    const endpoint = try lastEndpoint(server, &buf);
+    try std.testing.expectEqual(0, zmq_connect(client, endpoint.ptr));
+
+    // The client learns its peer's id from the connect notification.
+    var id: [256]u8 = undefined;
+    const id_len = zmq_recv(client, &id, id.len, 0);
+    try std.testing.expect(id_len > 0);
+    try expectRecv(client, "");
+    try std.testing.expectEqual(id_len, zmq_send(client, &id, @intCast(id_len), c.ZMQ_SNDMORE));
+    try std.testing.expectEqual(3, sendStr(client, "raw", 0));
+
+    // Server: connect notification, then the bytes, from the same peer.
+    var sid: [256]u8 = undefined;
+    const sid_len = zmq_recv(server, &sid, sid.len, 0);
+    try std.testing.expect(sid_len > 0);
+    try expectRecv(server, "");
+    var sid2: [256]u8 = undefined;
+    try std.testing.expectEqual(sid_len, zmq_recv(server, &sid2, sid2.len, 0));
+    try std.testing.expectEqualSlices(u8, sid[0..@intCast(sid_len)], sid2[0..@intCast(sid_len)]);
+    try expectRecv(server, "raw");
+
+    // Closing the client: the server gets an empty message.
+    _ = zmq_close(client);
+    try std.testing.expect(zmq_recv(server, &sid2, sid2.len, 0) > 0);
+    try expectRecv(server, "");
 }

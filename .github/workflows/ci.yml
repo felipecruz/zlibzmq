@@ -39,6 +39,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         draft: [false, true]
+        # Disabled for now: GitHub's macOS arm64 runners are capacity-limited and
+        # a third macOS job regularly gets cancelled unrun. Draft builds stay
+        # covered on Linux, and macOS by the stable and TSan jobs.
+        exclude:
+          - os: macos-latest
+            draft: true
     runs-on: ${{ matrix.os }}
     # Shutdown bugs show up as hangs; don't burn the default 6 hours on one.
     timeout-minutes: 30
@@ -61,6 +67,18 @@ jobs:
         run: zig build conformance -Ddraft=${{ matrix.draft }} -Dlibzmq=libzmq-ref --summary all
       - name: C example through the shared library
         run: zig build example-reqrep -Ddraft=${{ matrix.draft }}
+      - name: Upstream fuzz tests over a generated corpus
+        run: zig build fuzz -Ddraft=${{ matrix.draft }} -Dlibzmq=libzmq-ref --summary all
+      - name: Install the reference C libzmq
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y libzmq3-dev pkg-config
+          else
+            brew install zeromq
+          fi
+      - name: Wire interop with the reference C libzmq
+        # Homebrew's prefix (/opt/homebrew) on macOS, pkg-config on Linux.
+        run: zig build interop -Ddraft=${{ matrix.draft }} --summary all
 
   tsan:
     name: tsan (${{ matrix.os }})
@@ -81,6 +99,11 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
           cache-key: tsan
+      # macOS TSan binaries load the TSan runtime dylib through an rpath into
+      # the global cache; with the cache inside the workspace that rpath is
+      # relative and breaks for tests run from a scratch directory.
+      - name: Move the global Zig cache out of the workspace
+        run: echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-global-cache" >> "$GITHUB_ENV"
       - name: Unit tests under ThreadSanitizer
         run: zig build test -Dtsan=true
       - name: Conformance tests under ThreadSanitizer

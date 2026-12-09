@@ -24,6 +24,11 @@ const pipe_ = @import("../pipe/pipe.zig");
 const Pipe = pipe_.Pipe;
 const options_ = @import("options.zig");
 const Options = options_.Options;
+const EndpointPair = @import("../io/endpoint.zig").EndpointPair;
+const Session = @import("../io/session.zig").Session;
+const Listener = @import("../io/listener.zig").Listener;
+const Address = @import("../net/address.zig").Address;
+const TcpAddress = @import("../net/tcp_address.zig").TcpAddress;
 
 const Pair = @import("pair.zig").Pair;
 const Dealer = @import("dealer.zig").Dealer;
@@ -36,6 +41,7 @@ const Pub = @import("pub.zig").Pub;
 const Sub = @import("sub.zig").Sub;
 const XPub = @import("xpub.zig").XPub;
 const XSub = @import("xsub.zig").XSub;
+const Stream = @import("stream.zig").Stream;
 
 /// Process commands at most once per this many recv calls on the fast path.
 const inbound_poll_rate = 100;
@@ -57,6 +63,7 @@ pub const Variant = union(enum) {
     sub: Sub,
     xpub: XPub,
     xsub: XSub,
+    stream: Stream,
 };
 
 /// An outbound inproc connection, kept so zmq_disconnect can find its pipe.
@@ -64,6 +71,16 @@ const Inproc = struct {
     /// Owned copy of the endpoint address.
     uri: []u8,
     pipe: *Pipe,
+};
+
+/// A bound listener or connecting session, kept for zmq_unbind /
+/// zmq_disconnect (libzmq's _endpoints multimap).
+const EndpointEntry = struct {
+    /// Owned; the resolved endpoint (what ZMQ_LAST_ENDPOINT reports).
+    uri: []u8,
+    own: *Own,
+    /// Socket end of the session's pipe, if it exists.
+    pipe: ?*Pipe,
 };
 
 const tag_good: u32 = 0xbaddecaf;
@@ -76,6 +93,9 @@ pub const SocketBase = struct {
     mailbox: Mailbox(Command),
     pipes: std.ArrayList(*Pipe) = .empty,
     inprocs: std.ArrayList(Inproc) = .empty,
+    endpoints: std.ArrayList(EndpointEntry) = .empty,
+    /// zmq_disconnect with ZMQ_RECONNECT_STOP_AFTER_DISCONNECT.
+    disconnected: bool = false,
     /// zmq_ctx_term / zmq_ctx_shutdown was called.
     ctx_terminated: bool = false,
     /// Termination finished; the reaper may free the socket.
@@ -125,6 +145,7 @@ pub const SocketBase = struct {
             c.ZMQ_SUB => .{ .sub = .{ .xsub = .init(ctx.allocator) } },
             c.ZMQ_XPUB => .{ .xpub = .init(ctx.allocator) },
             c.ZMQ_XSUB => .{ .xsub = .init(ctx.allocator) },
+            c.ZMQ_STREAM => .{ .stream = .init() },
             else => return error.Inval,
         };
         const self = ctx.allocator.create(SocketBase) catch return error.NoMem;
@@ -161,6 +182,8 @@ pub const SocketBase = struct {
         self.pipes.deinit(a);
         for (self.inprocs.items) |i| a.free(i.uri);
         self.inprocs.deinit(a);
+        for (self.endpoints.items) |e| a.free(e.uri);
+        self.endpoints.deinit(a);
         self.last_endpoint.deinit(a);
         self.own.deinit();
         a.destroy(self);
@@ -222,28 +245,112 @@ pub const SocketBase = struct {
         const address = uri[sep + 3 ..];
         if (protocol.len == 0 or address.len == 0) return error.Inval;
         const p = std.meta.stringToEnum(Protocol, protocol) orelse return error.ProtoNoSupport;
-        // TODO(phase 4): tcp and ipc transports.
-        if (p != .inproc) return error.ProtoNoSupport;
         return .{ .protocol = p, .address = address };
     }
 
     pub fn bind(self: *SocketBase, uri: []const u8) err.Error!void {
         if (self.ctx_terminated) return error.Term;
         try self.processCommands(0, false);
-        _ = try parseUri(uri);
-
+        const parsed = try parseUri(uri);
         const ctx = self.own.object.ctx;
-        try ctx.registerEndpoint(uri, .{ .socket = self, .options = self.own.options });
-        ctx.connectPending(uri, self);
-        try self.setLastEndpoint(uri);
+
+        if (parsed.protocol == .inproc) {
+            try ctx.registerEndpoint(uri, .{ .socket = self, .options = self.own.options });
+            ctx.connectPending(uri, self);
+            try self.setLastEndpoint(uri);
+            self.own.options.connected = true;
+            return;
+        }
+
+        const io_thread = ctx.chooseIoThread(self.own.options.affinity) orelse return error.MThread;
+        const listener = try Listener.create(io_thread, self, self.own.options, if (parsed.protocol == .tcp) .tcp else .ipc);
+        listener.setLocalAddress(parsed.address) catch |e| {
+            listener.destroy();
+            self.eventValue(c.ZMQ_EVENT_BIND_FAILED, EndpointPair.unconnectedBind(parsed.address), @intCast(err.toErrno(e)));
+            return e;
+        };
+        try self.setLastEndpoint(listener.endpoint);
+        try self.addEndpoint(listener.endpoint, &listener.own, null);
         self.own.options.connected = true;
     }
 
     pub fn connect(self: *SocketBase, uri: []const u8) err.Error!void {
         if (self.ctx_terminated) return error.Term;
         try self.processCommands(0, false);
-        _ = try parseUri(uri);
-        try self.connectInproc(uri);
+        const parsed = try parseUri(uri);
+        if (parsed.protocol == .inproc) return self.connectInproc(uri);
+
+        // Several connects to one endpoint make no sense for these types.
+        const single_connect = switch (self.own.options.type) {
+            c.ZMQ_DEALER, c.ZMQ_SUB, c.ZMQ_PUB, c.ZMQ_REQ => true,
+            else => false,
+        };
+        if (single_connect and self.findEndpointEntry(uri) != null) return;
+
+        const ctx = self.own.object.ctx;
+        const io_thread = ctx.chooseIoThread(self.own.options.affinity) orelse return error.MThread;
+        if (parsed.protocol == .tcp and !validTcpConnectAddress(parsed.address)) return error.Inval;
+        const addr = try Address.create(self.allocator(), if (parsed.protocol == .tcp) .tcp else .ipc, parsed.address);
+        const session = Session.create(io_thread, true, self, self.own.options, addr) catch |e| {
+            addr.destroy();
+            return e;
+        };
+
+        // With ZMQ_IMMEDIATE the pipe is only created once connected.
+        var pipe: ?*Pipe = null;
+        if (self.own.options.immediate != 1) {
+            const o = &self.own.options;
+            const conflate = o.effectiveConflate();
+            const pipes = Pipe.createPair(
+                .{ &self.own.object, &session.own.object },
+                .{ if (conflate) -1 else o.sndhwm, if (conflate) -1 else o.rcvhwm },
+                .{ conflate, conflate },
+            ) catch |e| {
+                session.destroy();
+                return e;
+            };
+            try self.attachPipe(pipes[0], false, true);
+            session.attachPipe(pipes[1]);
+            pipe = pipes[0];
+        }
+
+        try self.setLastEndpoint(uri);
+        try self.addEndpoint(uri, &session.own, pipe);
+    }
+
+    /// libzmq's quick sanity check of "host:port" before deferring the
+    /// real resolution to the connecter: no '*' port on connect.
+    fn validTcpConnectAddress(address: []const u8) bool {
+        var i: usize = 0;
+        if (address.len > 0 and (std.ascii.isAlphanumeric(address[0]) or address[0] == '[' or address[0] == ':')) {
+            i = 1;
+            while (i < address.len) : (i += 1) {
+                const ch = address[i];
+                if (!(std.ascii.isAlphanumeric(ch) or std.mem.indexOfScalar(u8, ".-:%;[]_*", ch) != null)) break;
+            }
+        }
+        if (i != address.len) return false;
+        const colon = std.mem.lastIndexOfScalar(u8, address, ':') orelse return false;
+        return colon + 1 < address.len and std.ascii.isDigit(address[colon + 1]);
+    }
+
+    /// Launches a listener or session as our child and remembers it under
+    /// `uri` for zmq_unbind / zmq_disconnect.
+    fn addEndpoint(self: *SocketBase, uri: []const u8, child: *Own, pipe: ?*Pipe) error{NoMem}!void {
+        const a = self.allocator();
+        const owned = a.dupe(u8, uri) catch return error.NoMem;
+        self.endpoints.append(a, .{ .uri = owned, .own = child, .pipe = pipe }) catch {
+            a.free(owned);
+            return error.NoMem;
+        };
+        self.own.launchChild(child);
+    }
+
+    fn findEndpointEntry(self: *SocketBase, uri: []const u8) ?usize {
+        for (self.endpoints.items, 0..) |e, i| {
+            if (std.mem.eql(u8, e.uri, uri)) return i;
+        }
+        return null;
     }
 
     fn connectInproc(self: *SocketBase, uri: []const u8) err.Error!void {
@@ -311,7 +418,7 @@ pub const SocketBase = struct {
         // Commands may still hold pipes we're about to terminate.
         try self.processCommands(0, false);
         const parsed = try parseUri(uri);
-        std.debug.assert(parsed.protocol == .inproc);
+        if (parsed.protocol != .inproc) return self.termNetworkEndpoint(uri, parsed.address, parsed.protocol == .tcp);
 
         if (self.own.object.ctx.unregisterEndpoint(uri, self)) |_| return else |_| {}
 
@@ -329,6 +436,39 @@ pub const SocketBase = struct {
             entry.pipe.terminate(true);
         }
         if (!found) return error.NoEnt;
+    }
+
+    fn termNetworkEndpoint(self: *SocketBase, uri: []const u8, address: []const u8, tcp: bool) err.Error!void {
+        // Endpoints are keyed by their resolved form; the user may pass an
+        // equivalent spelling (e.g. tcp://localhost:5555, or an IPv4-mapped
+        // IPv6 address), so try resolving it as connect and as bind.
+        var buf: [TcpAddress.max_string_len]u8 = undefined;
+        var key: []const u8 = uri;
+        if (tcp and self.findEndpointEntry(uri) == null) {
+            for ([_]bool{ false, true }) |local| {
+                var ta: TcpAddress = .{};
+                ta.resolve(address, local, self.own.options.ipv6) catch continue;
+                key = ta.toString(&buf) catch continue;
+                if (self.findEndpointEntry(key) != null) break;
+            }
+        }
+
+        var found = false;
+        var i: usize = 0;
+        while (i < self.endpoints.items.len) {
+            const e = self.endpoints.items[i];
+            if (!std.mem.eql(u8, e.uri, key)) {
+                i += 1;
+                continue;
+            }
+            found = true;
+            if (e.pipe) |p| p.terminate(false);
+            self.own.termChild(e.own);
+            self.allocator().free(e.uri);
+            _ = self.endpoints.orderedRemove(i);
+        }
+        if (!found) return error.NoEnt;
+        if (self.own.options.reconnect_stop & c.ZMQ_RECONNECT_STOP_AFTER_DISCONNECT != 0) self.disconnected = true;
     }
 
     fn forgetInproc(self: *SocketBase, pipe: *Pipe) void {
@@ -483,16 +623,22 @@ pub const SocketBase = struct {
 
     /// Raises `event` if it is monitored. The endpoints are the local and
     /// remote addresses of the connection, if any.
-    pub fn event(self: *SocketBase, event_type: u64, values: []const u64, local: []const u8, remote: []const u8) void {
+    pub fn event(self: *SocketBase, event_type: u64, values: []const u64, pair: EndpointPair) void {
         self.monitor_sync.lock();
         defer self.monitor_sync.unlock();
-        if (self.monitor_events & event_type != 0) self.monitorEvent(event_type, values, local, remote);
+        if (self.monitor_events & event_type != 0) self.monitorEvent(event_type, values, pair);
+    }
+
+    /// Raises an event with one value (an fd, errno, interval, ...).
+    /// Called from io threads too.
+    pub fn eventValue(self: *SocketBase, event_type: u64, pair: EndpointPair, value: u64) void {
+        self.event(event_type, &.{value}, pair);
     }
 
     /// Sends one event, in the monitor's format version. Caller holds
     /// `monitor_sync`. Unlike libzmq, sends never block: when nobody reads the
     /// monitor endpoint, events are dropped rather than stalling this socket.
-    fn monitorEvent(self: *SocketBase, event_type: u64, values: []const u64, local: []const u8, remote: []const u8) void {
+    fn monitorEvent(self: *SocketBase, event_type: u64, values: []const u64, pair: EndpointPair) void {
         const s = self.monitor_socket orelse return;
         switch (self.monitor_event_version) {
             1 => {
@@ -502,7 +648,7 @@ pub const SocketBase = struct {
                 std.mem.writeInt(u16, head[0..2], @intCast(event_type), .native);
                 std.mem.writeInt(u32, head[2..6], @truncate(values[0]), .native);
                 if (!sendFrame(s, &head, true)) return;
-                _ = sendFrame(s, if (remote.len > 0) remote else local, false);
+                _ = sendFrame(s, pair.identifier(), false);
             },
             2 => {
                 // event, value count, values..., local endpoint, remote endpoint.
@@ -510,8 +656,8 @@ pub const SocketBase = struct {
                 const count: u64 = values.len;
                 if (!sendFrame(s, std.mem.asBytes(&count), true)) return;
                 for (values) |v| if (!sendFrame(s, std.mem.asBytes(&v), true)) return;
-                if (!sendFrame(s, local, true)) return;
-                _ = sendFrame(s, remote, false);
+                if (!sendFrame(s, pair.local, true)) return;
+                _ = sendFrame(s, pair.remote, false);
             },
             else => {},
         }
@@ -532,10 +678,21 @@ pub const SocketBase = struct {
     fn stopMonitor(self: *SocketBase, send_stopped_event: bool) void {
         const s = self.monitor_socket orelse return;
         if (send_stopped_event and self.monitor_events & c.ZMQ_EVENT_MONITOR_STOPPED != 0)
-            self.monitorEvent(c.ZMQ_EVENT_MONITOR_STOPPED, &.{0}, "", "");
+            self.monitorEvent(c.ZMQ_EVENT_MONITOR_STOPPED, &.{0}, .{});
         s.close();
         self.monitor_socket = null;
         self.monitor_events = 0;
+    }
+
+    /// zmq_socket_get_peer_state (ROUTER only): ZMQ_POLLOUT if a message
+    /// to `routing_id` can be sent without blocking.
+    pub fn getPeerState(self: *SocketBase, routing_id: []const u8) err.Error!c_int {
+        const router: *Router = switch (self.variant) {
+            .router => |*r| r,
+            else => return error.NotSup,
+        };
+        const op = router.out_pipes.get(routing_id) orelse return error.HostUnreach;
+        return if (op.pipe.checkHwm()) c.ZMQ_POLLOUT else 0;
     }
 
     /// zmq_close: hand the socket to the reaper, which finishes termination
@@ -579,7 +736,7 @@ pub const SocketBase = struct {
     // --- pipes --------------------------------------------------------------
 
     pub fn attachPipe(self: *SocketBase, pipe: *Pipe, subscribe_to_all: bool, locally_initiated: bool) error{NoMem}!void {
-        pipe.setEventSink(self);
+        pipe.setEventSink(.{ .socket = self });
         self.pipes.append(self.allocator(), pipe) catch return error.NoMem;
         switch (self.variant) {
             inline else => |*v| try v.xattachPipe(self, pipe, subscribe_to_all, locally_initiated),
@@ -603,11 +760,25 @@ pub const SocketBase = struct {
         }
     }
 
+    /// The session reconnected and replaced the pipe's queue.
+    pub fn hiccuped(self: *SocketBase, pipe: *Pipe) void {
+        if (self.own.options.immediate == 1) {
+            pipe.terminate(false);
+            return;
+        }
+        switch (self.variant) {
+            inline else => |*v| if (@hasDecl(@TypeOf(v.*), "xhiccuped")) v.xhiccuped(self, pipe),
+        }
+    }
+
     pub fn pipeTerminated(self: *SocketBase, pipe: *Pipe) void {
         switch (self.variant) {
             inline else => |*v| v.xpipeTerminated(self, pipe),
         }
         self.forgetInproc(pipe);
+        for (self.endpoints.items) |*e| {
+            if (e.pipe == pipe) e.pipe = null;
+        }
         if (std.mem.indexOfScalar(*Pipe, self.pipes.items, pipe)) |i| _ = self.pipes.swapRemove(i);
         if (self.own.isTerminating()) self.own.unregisterTermAck();
     }
@@ -662,6 +833,11 @@ pub const SocketBase = struct {
             .term_req => |child| self.own.processTermReq(child),
             .term => |linger| self.processTerm(linger),
             .term_ack => self.own.processTermAck(),
+            .term_endpoint => |ep| {
+                // A session gave up on its endpoint.
+                self.termEndpoint(ep) catch {};
+                self.allocator().free(ep);
+            },
             else => unreachable,
         }
     }

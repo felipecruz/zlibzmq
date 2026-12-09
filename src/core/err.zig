@@ -35,6 +35,9 @@ pub const Error = error{
     Acces,
     Pipe,
     BadF,
+    /// EPROTO: malformed ZMTP input or a ZMTP/ZAP handshake protocol violation.
+    Proto,
+    NameTooLong,
     /// libzmq-specific
     Fsm,
     NoCompatProto,
@@ -76,6 +79,8 @@ const table = [_]Entry{
     .{ .err = error.Acces, .errno = c.EACCES },
     .{ .err = error.Pipe, .errno = c.EPIPE },
     .{ .err = error.BadF, .errno = c.EBADF },
+    .{ .err = error.Proto, .errno = c.EPROTO },
+    .{ .err = error.NameTooLong, .errno = c.ENAMETOOLONG },
     .{ .err = error.Fsm, .errno = c.EFSM },
     .{ .err = error.NoCompatProto, .errno = c.ENOCOMPATPROTO },
     .{ .err = error.Term, .errno = c.ETERM },

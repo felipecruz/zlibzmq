@@ -8,6 +8,8 @@
 # access for pyzmq and its build/test dependencies. Tests that need CURVE or
 # the draft API skip themselves (zmq.has("curve") is false).
 set -eu
+# zig build only shows a step's stderr, and only pytest's stdout says what failed.
+exec 1>&2
 
 PYZMQ_REPO=${PYZMQ_REPO:-https://github.com/zeromq/pyzmq.git}
 PYZMQ_REF=${PYZMQ_REF:-v27.3.0}

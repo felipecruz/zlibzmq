@@ -72,7 +72,15 @@ jobs:
       - name: Install the reference C libzmq
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update && sudo apt-get install -y libzmq3-dev pkg-config
+            sudo apt-get update
+            # Some ubuntu-26.04 images ship without the Ubuntu archive in
+            # their apt sources (only packages.microsoft.com).
+            if ! apt-cache show libzmq3-dev > /dev/null 2>&1; then
+              echo "deb http://archive.ubuntu.com/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") main universe" |
+                sudo tee /etc/apt/sources.list.d/ubuntu-archive.list
+              sudo apt-get update
+            fi
+            sudo apt-get install -y libzmq3-dev pkg-config
           else
             brew install zeromq
           fi

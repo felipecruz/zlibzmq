@@ -57,7 +57,7 @@ cd build
 # Make sure the selftest resolves libzmq from the zlibzmq prefix.
 case $(uname -s) in
 Darwin) loaded=$(DYLD_PRINT_LIBRARIES=1 ./czmq_selftest --number 2>&1 | grep -o '/[^ ]*libzmq[^ /]*$' || true) ;;
-*) loaded=$(ldd ./czmq_selftest | awk '/libzmq/ {print $3}') ;;
+*) loaded=$(ldd ./czmq_selftest | awk '$1 ~ /^libzmq\.so/ {print $3}') ;;
 esac
 echo "loaded: $loaded"
 case $(cd "$(dirname "$loaded")" 2>/dev/null && pwd -P) in

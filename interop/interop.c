@@ -24,6 +24,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -220,6 +221,35 @@ static int monitor_poll (void *mon)
     return event;
 }
 
+/* Waits up to `timeout_ms` for `event`; returns its value, or dies. Other
+ * events are skipped. */
+static uint32_t monitor_wait (void *mon, int event, int timeout_ms)
+{
+    const int64_t deadline = now_ms () + timeout_ms;
+    while (now_ms () < deadline) {
+        zmq_msg_t msg;
+        zmq_msg_init (&msg);
+        set_int (mon, ZMQ_RCVTIMEO, (int) (deadline - now_ms ()) + 1);
+        if (zmq_msg_recv (&msg, mon, 0) == -1) {
+            zmq_msg_close (&msg);
+            break;
+        }
+        uint16_t got;
+        uint32_t value;
+        memcpy (&got, zmq_msg_data (&msg), sizeof got);
+        memcpy (&value, (char *) zmq_msg_data (&msg) + sizeof got,
+                sizeof value);
+        zmq_msg_close (&msg);
+        zmq_msg_init (&msg);
+        zmq_msg_recv (&msg, mon, 0); /* endpoint frame */
+        zmq_msg_close (&msg);
+        if (got == event)
+            return value;
+    }
+    die ("no monitor event %d within %d ms", event, timeout_ms);
+    return 0;
+}
+
 static void monitor_close (void *s, void *mon)
 {
     zmq_socket_monitor (s, NULL, 0);
@@ -234,6 +264,9 @@ typedef struct
     void *ctx;
     void *s;
     const char *peer; /* the peer's Socket-Type */
+    int has_zap;      /* a ZAP handler thread runs in ctx */
+    pthread_t zap;
+    void *mon; /* monitor opened by setup, before bind/connect */
 } side_t;
 
 typedef struct
@@ -502,6 +535,136 @@ static void run_heartbeat (side_t *x, int role)
     monitor_close (x->s, mon);
 }
 
+/* PLAIN: role A is a DEALER client, role B a ROUTER server whose ZAP
+ * handler accepts admin/secret and names the user "admin-id". In "plain"
+ * the server checks every message carries that User-Id; in "plain-denied"
+ * the client sends a wrong password and both sides must report the 400
+ * the handler answered (the client learns it from the server's ERROR). */
+static const char plain_user[] = "admin";
+static const char plain_password[] = "secret";
+static const char plain_user_id[] = "admin-id";
+
+static void zap_reply (void *zap,
+                       const char *request_id,
+                       const char *code,
+                       const char *user_id)
+{
+    send_str (zap, "1.0", ZMQ_SNDMORE);
+    send_str (zap, request_id, ZMQ_SNDMORE);
+    send_str (zap, code, ZMQ_SNDMORE);
+    send_str (zap, "", ZMQ_SNDMORE);
+    send_str (zap, user_id, ZMQ_SNDMORE);
+    send_frame (zap, "", 0, 0);
+}
+
+/* Reads one request frame into buf (NUL-terminated); 0 on ETERM. */
+static int zap_frame (void *zap, char *buf, size_t size)
+{
+    const int n = zmq_recv (zap, buf, size - 1, 0);
+    if (n == -1) {
+        if (zmq_errno () == ETERM)
+            return 0;
+        die ("zap recv");
+    }
+    buf[(size_t) n < size - 1 ? (size_t) n : size - 1] = 0;
+    return 1;
+}
+
+static void *zap_handler (void *ctx)
+{
+    void *zap = zmq_socket (ctx, ZMQ_REP);
+    if (!zap || zmq_bind (zap, "inproc://zeromq.zap.01") == -1)
+        die ("zap bind");
+    for (;;) {
+        /* version, request id, domain, address, routing id, mechanism,
+         * username, password */
+        char f[8][256];
+        int i;
+        for (i = 0; i < 8; i++)
+            if (!zap_frame (zap, f[i], sizeof f[i]))
+                goto done;
+        const int ok = strcmp (f[0], "1.0") == 0
+                       && strcmp (f[5], "PLAIN") == 0
+                       && strcmp (f[6], plain_user) == 0
+                       && strcmp (f[7], plain_password) == 0;
+        zap_reply (zap, f[1], ok ? "200" : "400", ok ? plain_user_id : "");
+    }
+done:
+    zmq_close (zap);
+    return NULL;
+}
+
+static void setup_plain_common (side_t *x, int role, const char *password)
+{
+    if (role == 0) {
+        if (zmq_setsockopt (x->s, ZMQ_PLAIN_USERNAME, plain_user,
+                            strlen (plain_user))
+              == -1
+            || zmq_setsockopt (x->s, ZMQ_PLAIN_PASSWORD, password,
+                               strlen (password))
+                 == -1)
+            die ("setsockopt PLAIN credentials");
+    } else {
+        if (pthread_create (&x->zap, NULL, zap_handler, x->ctx) != 0)
+            die ("pthread_create");
+        x->has_zap = 1;
+        set_int (x->s, ZMQ_PLAIN_SERVER, 1);
+        if (zmq_setsockopt (x->s, ZMQ_ZAP_DOMAIN, "interop", 7) == -1)
+            die ("setsockopt ZMQ_ZAP_DOMAIN");
+    }
+}
+
+static void setup_plain (side_t *x, int role)
+{
+    setup_plain_common (x, role, plain_password);
+}
+
+/* The client gives up after an authentication failure, so the event is
+ * only emitted once: monitor before connecting. */
+static void setup_plain_denied (side_t *x, int role)
+{
+    setup_plain_common (x, role, "wrong");
+    x->mon = monitor_open (x->ctx, x->s,
+                           ZMQ_EVENT_HANDSHAKE_FAILED_AUTH
+                             | ZMQ_EVENT_DISCONNECTED);
+}
+
+static void run_plain (side_t *x, int role)
+{
+    for (unsigned i = 0; i < NSIZES; i++) {
+        if (role == 0) {
+            send_payload (x->s, sizes[i], i, 0);
+            expect_payload (x->s, sizes[i], i, 0, x->peer);
+        } else {
+            zmq_msg_t id;
+            recv_frame (x->s, &id, 1, NULL);
+            zmq_msg_t msg;
+            recv_frame (x->s, &msg, 0, x->peer);
+            const char *user_id = zmq_msg_gets (&msg, "User-Id");
+            if (!user_id || strcmp (user_id, plain_user_id) != 0)
+                die ("User-Id is \"%s\", expected \"%s\"",
+                     user_id ? user_id : "(none)", plain_user_id);
+            if (zmq_msg_send (&id, x->s, ZMQ_SNDMORE) == -1
+                || zmq_msg_send (&msg, x->s, 0) == -1)
+                die ("echo send");
+        }
+    }
+}
+
+static void run_plain_denied (side_t *x, int role)
+{
+    const uint32_t status =
+      monitor_wait (x->mon, ZMQ_EVENT_HANDSHAKE_FAILED_AUTH, 5000);
+    if (status != 400)
+        die ("auth failure status %u, expected 400", status);
+    /* The server reports the failure when the ZAP reply arrives, before it
+     * sends ERROR: closing now could cut the ERROR off. Stay until the
+     * connection is gone. */
+    if (role == 1)
+        monitor_wait (x->mon, ZMQ_EVENT_DISCONNECTED, 5000);
+    monitor_close (x->s, x->mon);
+}
+
 /* Raw TCP/IPC between two STREAM sockets: each side first sees the
  * [id, ""] connect notification, then A sends "ping" and B answers "pong".
  * The bytes may arrive in pieces, so both sides reassemble. */
@@ -562,6 +725,9 @@ static const scenario_t scenarios[] = {
   {"xpub-xsub", {ZMQ_XPUB, ZMQ_XSUB}, setup_sub, run_pubsub},
   {"heartbeat", {ZMQ_PAIR, ZMQ_PAIR}, setup_heartbeat, run_heartbeat},
   {"stream", {ZMQ_STREAM, ZMQ_STREAM}, NULL, run_stream},
+  {"plain", {ZMQ_DEALER, ZMQ_ROUTER}, setup_plain, run_plain},
+  {"plain-denied", {ZMQ_DEALER, ZMQ_ROUTER}, setup_plain_denied,
+   run_plain_denied},
 };
 #define NSCENARIOS (sizeof scenarios / sizeof scenarios[0])
 
@@ -607,6 +773,7 @@ static int run_side (const char *name,
     const int role = role_arg[0] - 'A';
 
     side_t x;
+    memset (&x, 0, sizeof x);
     x.ctx = zmq_ctx_new ();
     if (!x.ctx)
         die ("ctx_new");
@@ -641,6 +808,8 @@ static int run_side (const char *name,
         die ("close");
     if (zmq_ctx_term (x.ctx) == -1)
         die ("ctx_term");
+    if (x.has_zap)
+        pthread_join (x.zap, NULL);
     return 0;
 }
 

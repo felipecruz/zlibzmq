@@ -59,6 +59,8 @@ const conformance_tests = [_][]const u8{
     "test_security_gssapi",
     "test_security_no_zap_handler",
     "test_security_null",
+    "test_security_plain",
+    "test_security_zap",
     "test_setsockopt",
     "test_shutdown_stress",
     "test_socket_null",
@@ -380,8 +382,15 @@ const Conformance = struct {
         const cxx_flags: []const []const u8 = &.{ "-std=c++11", "-Wno-deprecated-declarations" };
         mod.addCSourceFiles(.{
             .root = upstream.path(b, "tests"),
-            .files = &.{ "testutil.cpp", "testutil_unity.cpp", "testutil_security.cpp", "testutil_monitoring.cpp" },
+            .files = &.{ "testutil.cpp", "testutil_unity.cpp", "testutil_monitoring.cpp" },
             .flags = cxx_flags,
+        });
+        // In draft builds socket_config_null_server reads its config pointer
+        // as an int, and test_security_zap passes it a key string: an
+        // unaligned read that UBSan traps on (harmless in libzmq's builds).
+        mod.addCSourceFile(.{
+            .file = upstream.path(b, "tests/testutil_security.cpp"),
+            .flags = &.{ "-std=c++11", "-Wno-deprecated-declarations", "-fno-sanitize=alignment" },
         });
         mod.addCSourceFile(.{ .file = upstream.path(b, b.fmt("tests/{s}.cpp", .{name})), .flags = cxx_flags });
         mod.linkLibrary(self.lib);

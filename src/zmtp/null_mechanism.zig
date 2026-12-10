@@ -28,7 +28,7 @@ pub const NullMechanism = struct {
     zap_reply_received: bool = false,
 
     pub const ready_command_name = "\x05READY";
-    pub const error_command_name = "\x05ERROR";
+    pub const error_command_name = mechanism.error_command_name;
     const error_reason_len_size = 1;
 
     pub fn init(allocator: std.mem.Allocator, config: Config, host: Host) err.Error!NullMechanism {
@@ -101,13 +101,7 @@ pub const NullMechanism = struct {
     }
 
     fn processErrorCommand(self: *NullMechanism, data: []const u8) err.Error!void {
-        const fixed_prefix_size = error_command_name.len + error_reason_len_size;
-        if (data.len < fixed_prefix_size)
-            return self.base.protocolError(c.ZMQ_PROTOCOL_ERROR_ZMTP_MALFORMED_COMMAND_ERROR);
-        const reason_len: usize = data[error_command_name.len];
-        if (reason_len > data.len - fixed_prefix_size)
-            return self.base.protocolError(c.ZMQ_PROTOCOL_ERROR_ZMTP_MALFORMED_COMMAND_ERROR);
-        self.base.handleErrorReason(data[fixed_prefix_size..][0..reason_len]);
+        try self.base.processErrorCommand(data, error_command_name.len);
         self.error_command_received = true;
     }
 

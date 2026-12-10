@@ -8,6 +8,7 @@ const mechanism = @import("mechanism.zig");
 pub const Encoder = @import("encoder.zig").Encoder;
 pub const Decoder = @import("decoder.zig").Decoder;
 pub const Mechanism = mechanism.Mechanism;
+pub const MechanismKind = mechanism.Kind;
 pub const Host = mechanism.Host;
 
 /// The mechanism name in the ZMTP 3.x greeting.

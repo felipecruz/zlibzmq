@@ -19,8 +19,6 @@ CZMQ_REF=${CZMQ_REF:-b669c7eb60cb8f587071ac6ece7cd68d30ac4017}
 # then the option czmq's assertion must name, then why. A listed test that
 # passes, or fails some other way, fails the run.
 xfail="
-zauth   ZMQ_PLAIN_SERVER (PLAIN, Phase 5)
-zproxy  ZMQ_PLAIN_SERVER (PLAIN, Phase 5)
 zsock   ZMQ_SOCKS_PROXY (SOCKS5, Phase 6)
 "
 

@@ -69,9 +69,13 @@ pub const Options = struct {
     multicast_hops: i32 = 1,
     multicast_maxtpdu: i32 = 1500,
     multicast_loop: bool = true,
-    /// Security mechanism (only ZMQ_NULL until Phase 5).
+    /// Security mechanism: ZMQ_NULL, ZMQ_PLAIN or ZMQ_CURVE.
     mechanism: i32 = c.ZMQ_NULL,
     as_server: bool = false,
+    plain_username: [255]u8 = undefined,
+    plain_username_size: u8 = 0,
+    plain_password: [255]u8 = undefined,
+    plain_password_size: u8 = 0,
     /// Max time for the ZMTP handshake, in ms (0 = no limit).
     handshake_ivl: i32 = 30000,
     /// Heartbeat TTL sent in PINGs, in deciseconds.
@@ -99,6 +103,14 @@ pub const Options = struct {
 
     pub fn zapDomain(self: *const Options) []const u8 {
         return self.zap_domain[0..self.zap_domain_size];
+    }
+
+    pub fn plainUsername(self: *const Options) []const u8 {
+        return self.plain_username[0..self.plain_username_size];
+    }
+
+    pub fn plainPassword(self: *const Options) []const u8 {
+        return self.plain_password[0..self.plain_password_size];
     }
 
     pub fn boundDevice(self: *const Options) []const u8 {
@@ -168,6 +180,12 @@ pub const Options = struct {
             c.ZMQ_MULTICAST_MAXTPDU => self.multicast_maxtpdu = try positive(int),
             c.ZMQ_MULTICAST_LOOP => self.multicast_loop = (int orelse return error.Inval) != 0,
             c.ZMQ_HANDSHAKE_IVL => self.handshake_ivl = try nonNegative(int),
+            c.ZMQ_PLAIN_SERVER => {
+                self.as_server = try boolInt(int) != 0;
+                self.mechanism = if (self.as_server) c.ZMQ_PLAIN else c.ZMQ_NULL;
+            },
+            c.ZMQ_PLAIN_USERNAME => try self.setPlainCredential(optval, &self.plain_username, &self.plain_username_size),
+            c.ZMQ_PLAIN_PASSWORD => try self.setPlainCredential(optval, &self.plain_password, &self.plain_password_size),
             c.ZMQ_HEARTBEAT_IVL => self.heartbeat_interval = try nonNegative(int),
             c.ZMQ_HEARTBEAT_TTL => {
                 // Milliseconds in, deciseconds on the wire.
@@ -207,6 +225,21 @@ pub const Options = struct {
         }
     }
 
+    /// ZMQ_PLAIN_USERNAME / ZMQ_PLAIN_PASSWORD: a value makes the socket a
+    /// PLAIN client; an empty one (libzmq: NULL with length 0) goes back to
+    /// NULL. The C API maps both NULL and a zero length to an empty slice.
+    fn setPlainCredential(self: *Options, optval: []const u8, buf: *[255]u8, size: *u8) err.Error!void {
+        if (optval.len == 0) {
+            self.mechanism = c.ZMQ_NULL;
+            return;
+        }
+        if (optval.len > buf.len) return error.Inval;
+        @memcpy(buf[0..optval.len], optval);
+        size.* = @intCast(optval.len);
+        self.as_server = false;
+        self.mechanism = c.ZMQ_PLAIN;
+    }
+
     pub fn getsockopt(self: *const Options, option: c_int, optval: []u8, optvallen: *usize) err.Error!void {
         switch (option) {
             c.ZMQ_SNDHWM => return putInt(optval, optvallen, self.sndhwm),
@@ -244,6 +277,8 @@ pub const Options = struct {
             c.ZMQ_MULTICAST_LOOP => return putInt(optval, optvallen, @intFromBool(self.multicast_loop)),
             c.ZMQ_MECHANISM => return putInt(optval, optvallen, self.mechanism),
             c.ZMQ_PLAIN_SERVER => return putInt(optval, optvallen, @intFromBool(self.as_server and self.mechanism == c.ZMQ_PLAIN)),
+            c.ZMQ_PLAIN_USERNAME => return putString(optval, optvallen, self.plainUsername()),
+            c.ZMQ_PLAIN_PASSWORD => return putString(optval, optvallen, self.plainPassword()),
             c.ZMQ_HANDSHAKE_IVL => return putInt(optval, optvallen, self.handshake_ivl),
             c.ZMQ_HEARTBEAT_IVL => return putInt(optval, optvallen, self.heartbeat_interval),
             c.ZMQ_HEARTBEAT_TTL => return putInt(optval, optvallen, @as(i32, self.heartbeat_ttl) * 100),

@@ -32,12 +32,12 @@ with modern tooling.
 
 ## Status
 
-Phases 0–4 of 8 are done. The inproc, TCP and IPC transports work, speaking ZMTP 1.0 to
-3.1 with the NULL security mechanism (and ZAP), with the PAIR, DEALER, ROUTER, REQ, REP, PUSH,
+Phases 0–4 of 8 are done and Phase 5 (security) is under way. The inproc, TCP and IPC transports
+work, speaking ZMTP 1.0 to 3.1 with the NULL and PLAIN security mechanisms (and ZAP), with the PAIR, DEALER, ROUTER, REQ, REP, PUSH,
 PULL, PUB, SUB, XPUB, XSUB and STREAM socket types, plus `zmq_poll`, `zmq_poller`, `zmq_timers`,
-`zmq_proxy` and the socket monitor. 88 of libzmq's own tests pass against it, and every
-socket pair interoperates over TCP and IPC with the reference C libzmq in both directions. PLAIN and CURVE
-security, and the draft socket types, are not implemented yet. See [PLAN.md](PLAN.md#9-status)
+`zmq_proxy` and the socket monitor. 90 of libzmq's own tests pass against it, and every
+socket pair interoperates over TCP and IPC with the reference C libzmq in both directions. CURVE
+security and the draft socket types are not implemented yet. See [PLAN.md](PLAN.md#9-status)
 for details and the list of conformance tests that pass.
 
 ### Compatibility
@@ -51,13 +51,13 @@ for details and the list of conformance tests that pass.
 | ThreadSanitizer | ✅ | ✅ | — |
 | Wire interop with C libzmq | ✅ 4.3.5 (Ubuntu package) | ✅ 4.3.5 (Homebrew) | — |
 | pyzmq 27.3 test suite | ✅ | ✅ | — |
-| czmq selftests (27 of 30; the rest need PLAIN or SOCKS5) | ✅ | ✅ | — |
+| czmq selftests (29 of 30; `zsock` needs SOCKS5) | ✅ | ✅ | — |
 
 | Feature | Status |
 |---|---|
 | Transports | ✅ `inproc`, `tcp` (IPv4/IPv6), `ipc` · ❌ `pgm`, `epgm`, `tipc`, `vmci`, `udp`, `ws` |
 | ZMTP | ✅ 1.0, 2.0, 3.0, 3.1 |
-| Security | ✅ NULL + ZAP · ❌ PLAIN, CURVE (Phase 5) |
+| Security | ✅ NULL, PLAIN + ZAP · ❌ CURVE (Phase 5) |
 | Socket types | ✅ PAIR, REQ, REP, DEALER, ROUTER, PUB, SUB, XPUB, XSUB, PUSH, PULL, STREAM · ❌ draft types (Phase 6) |
 | Zig | 0.17.0 |
 

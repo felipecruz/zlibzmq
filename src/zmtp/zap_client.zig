@@ -10,9 +10,8 @@
 //!   user id | metadata
 //!
 //! A mechanism embeds a `ZapClient` next to its `Base` and passes the base
-//! in. libzmq's zap_client_common_handshake_t (PLAIN/CURVE servers) is not
-//! a separate type: those mechanisms read `statusCode()` after a reply to
-//! pick their next state.
+//! in. The PLAIN and CURVE servers embed a `CommonHandshake` instead
+//! (libzmq's zap_client_common_handshake_t), which also tracks their state.
 
 const std = @import("std");
 const c = @import("zmq_h");
@@ -20,7 +19,9 @@ const err = @import("../core/err.zig");
 const msg_mod = @import("../core/msg.zig");
 const Msg = msg_mod.Msg;
 const Flags = msg_mod.Flags;
-const Base = @import("mechanism.zig").Base;
+const mechanism_mod = @import("mechanism.zig");
+const Base = mechanism_mod.Base;
+const Status = mechanism_mod.Status;
 
 pub const ZapClient = struct {
     /// Status code of the last valid reply: "200", "300", "400" or "500".
@@ -103,6 +104,64 @@ pub const ZapClient = struct {
     fn handleZapStatusCode(self: *const ZapClient, base: *const Base) void {
         if (self.status_code[0] == '2') return;
         base.host.eventHandshakeFailedAuth(@as(c_int, self.status_code[0] - '0') * 100);
+    }
+};
+
+/// Server states of the PLAIN and CURVE handshakes.
+pub const ServerState = enum {
+    waiting_for_hello,
+    sending_welcome,
+    waiting_for_initiate,
+    waiting_for_zap_reply,
+    sending_ready,
+    sending_error,
+    error_sent,
+    ready,
+};
+
+/// The ZAP part of a PLAIN or CURVE server handshake: after the peer's
+/// credentials go to ZAP, a 200 reply moves on to `zap_reply_ok_state`, a
+/// 300 drops the peer silently and 400/500 send an ERROR command.
+pub const CommonHandshake = struct {
+    state: ServerState = .waiting_for_hello,
+    zap_reply_ok_state: ServerState,
+    zap: ZapClient = .{},
+
+    pub const error_command_name = "\x05ERROR";
+
+    pub fn status(self: *const CommonHandshake) Status {
+        return switch (self.state) {
+            .ready => .ready,
+            .error_sent => .@"error",
+            else => .handshaking,
+        };
+    }
+
+    pub fn zapMsgAvailable(self: *CommonHandshake, base: *Base) err.Error!void {
+        if (self.state != .waiting_for_zap_reply) return error.Fsm;
+        try self.receiveAndProcessZapReply(base);
+    }
+
+    /// Reads the ZAP reply if it is there and picks the next state.
+    pub fn receiveAndProcessZapReply(self: *CommonHandshake, base: *Base) err.Error!void {
+        std.debug.assert(self.state == .waiting_for_zap_reply);
+        if (!try self.zap.receiveAndProcessZapReply(base)) return;
+        self.state = switch (self.zap.statusCode()[0]) {
+            '2' => self.zap_reply_ok_state,
+            // Temporary failure: disconnect without an ERROR (CurveZMQ RFC).
+            '3' => .error_sent,
+            else => .sending_error,
+        };
+    }
+
+    /// ERROR command carrying the ZAP status code.
+    pub fn produceError(self: *const CommonHandshake, m: *Msg) err.Error!void {
+        const code = self.zap.statusCode();
+        try m.initSize(error_command_name.len + 1 + code.len);
+        const buf = m.slice();
+        @memcpy(buf[0..error_command_name.len], error_command_name);
+        buf[error_command_name.len] = @intCast(code.len);
+        @memcpy(buf[error_command_name.len + 1 ..], code);
     }
 };
 

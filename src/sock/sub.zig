@@ -64,6 +64,10 @@ pub const Sub = struct {
         self.xsub.xreadActivated(s, pipe);
     }
 
+    pub fn xhiccuped(self: *Sub, s: *SocketBase, pipe: *Pipe) void {
+        self.xsub.xhiccuped(s, pipe);
+    }
+
     pub fn xwriteActivated(self: *Sub, s: *SocketBase, pipe: *Pipe) void {
         self.xsub.xwriteActivated(s, pipe);
     }

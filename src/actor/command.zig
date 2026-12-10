@@ -4,7 +4,9 @@
 const Object = @import("object.zig").Object;
 const Own = @import("own.zig").Own;
 const Pipe = @import("../pipe/pipe.zig").Pipe;
+const UPipe = @import("../pipe/pipe.zig").UPipe;
 const SocketBase = @import("../sock/socket_base.zig").SocketBase;
+const StreamEngine = @import("../io/stream_engine.zig").StreamEngine;
 
 pub const Command = struct {
     destination: *Object,
@@ -17,16 +19,17 @@ pub const Command = struct {
         plug,
         /// Sent to an owner to take ownership of a new object.
         own: *Own,
-        /// Attach an engine to a session (not used yet).
-        attach: ?*anyopaque,
+        /// Hands a connected engine to its session (io thread).
+        attach: *StreamEngine,
         /// Sent from a connecting socket/session to the peer to attach a pipe.
         bind: *Pipe,
         /// The writer flushed messages into a pipe whose reader was asleep.
         activate_read,
         /// The reader consumed messages; carries its read counter.
         activate_write: u64,
-        /// Reconnection: replaces the peer's outbound ypipe.
-        hiccup: *anyopaque,
+        /// Reconnection: the peer replaced its inbound ypipe with this one,
+        /// which becomes our outbound ypipe.
+        hiccup: *UPipe,
         pipe_term,
         pipe_term_ack,
         pipe_hwm: struct { inhwm: i32, outhwm: i32 },
@@ -41,6 +44,10 @@ pub const Command = struct {
         /// Bind side processed a pending inproc connection: the connecting
         /// socket finishes setting up its end of the pipe, on its own thread.
         inproc_connected: struct { pipe: *Pipe, hwms: Pipe.Hwms },
+        /// A session gives up on its endpoint (reconnect disabled or
+        /// refused): the socket unbinds/disconnects it. Owned string.
+        term_endpoint: []u8,
+        /// The connecter hit ZMQ_RECONNECT_STOP_CONN_REFUSED.
         conn_failed,
         /// Sent to the context's term mailbox once all sockets are gone.
         done,

@@ -12,13 +12,18 @@ const IoThread = @import("io_thread.zig").IoThread;
 const Reaper = @import("reaper.zig").Reaper;
 const Pipe = @import("../pipe/pipe.zig").Pipe;
 const SocketBase = @import("../sock/socket_base.zig").SocketBase;
+const Session = @import("../io/session.zig").Session;
+const Listener = @import("../io/listener.zig").Listener;
+const Connecter = @import("../io/connecter.zig").Connecter;
+const StreamEngine = @import("../io/stream_engine.zig").StreamEngine;
+const UPipe = @import("../pipe/pipe.zig").UPipe;
 
 pub const Object = struct {
     ctx: *Ctx,
     tid: u32,
     kind: Kind,
 
-    pub const Kind = enum { io_thread, reaper, socket, pipe };
+    pub const Kind = enum { io_thread, reaper, socket, pipe, session, listener, connecter };
 
     pub fn processCommand(self: *Object, cmd: Command) void {
         switch (self.kind) {
@@ -26,6 +31,9 @@ pub const Object = struct {
             .pipe => Pipe.fromObject(self).processCommand(cmd),
             .io_thread => IoThread.fromObject(self).processCommand(cmd),
             .reaper => Reaper.fromObject(self).processCommand(cmd),
+            .session => Session.fromObject(self).processCommand(cmd),
+            .listener => Listener.fromObject(self).processCommand(cmd),
+            .connecter => Connecter.fromObject(self).processCommand(cmd),
         }
     }
 
@@ -37,6 +45,33 @@ pub const Object = struct {
     pub fn sendStop(self: *Object) void {
         // Sent to self, through the mailbox, so it is processed in order.
         self.send(self, .stop);
+    }
+
+    pub fn sendPlug(self: *Object, destination: *Own, inc_seqnum: bool) void {
+        if (inc_seqnum) destination.incSeqnum();
+        self.send(&destination.object, .plug);
+    }
+
+    pub fn sendOwn(self: *Object, destination: *Own, object: *Own) void {
+        destination.incSeqnum();
+        self.send(&destination.object, .{ .own = object });
+    }
+
+    pub fn sendAttach(self: *Object, destination: *Session, engine: *StreamEngine, inc_seqnum: bool) void {
+        if (inc_seqnum) destination.own.incSeqnum();
+        self.send(&destination.own.object, .{ .attach = engine });
+    }
+
+    pub fn sendHiccup(self: *Object, destination: *Pipe, pipe: *UPipe) void {
+        self.send(&destination.object, .{ .hiccup = pipe });
+    }
+
+    pub fn sendTermEndpoint(self: *Object, destination: *Own, endpoint: []u8) void {
+        self.send(&destination.object, .{ .term_endpoint = endpoint });
+    }
+
+    pub fn sendConnFailed(self: *Object, destination: *Own) void {
+        self.send(&destination.object, .conn_failed);
     }
 
     pub fn sendBind(self: *Object, destination: *Own, pipe: *Pipe, inc_seqnum: bool) void {

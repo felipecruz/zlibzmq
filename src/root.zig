@@ -31,6 +31,23 @@ pub const Mtrie = @import("sub/mtrie.zig").Mtrie;
 pub const RadixTree = @import("sub/radix_tree.zig").RadixTree;
 pub const capabilities = @import("capabilities.zig");
 pub const proxy = @import("proxy.zig");
+pub const ip_resolver = @import("net/ip_resolver.zig");
+pub const ip = @import("net/ip.zig");
+pub const tcp = @import("net/tcp.zig");
+pub const tcp_address = @import("net/tcp_address.zig");
+pub const TcpAddress = tcp_address.TcpAddress;
+pub const ipc_address = @import("net/ipc_address.zig");
+pub const IpcAddress = ipc_address.IpcAddress;
+pub const mechanism = @import("zmtp/mechanism.zig");
+pub const Mechanism = mechanism.Mechanism;
+pub const zap_client = @import("zmtp/zap_client.zig");
+pub const zmtp_encoder = @import("zmtp/encoder.zig");
+pub const Encoder = zmtp_encoder.Encoder;
+pub const zmtp_decoder = @import("zmtp/decoder.zig");
+pub const Decoder = zmtp_decoder.Decoder;
+pub const net = @import("net/net.zig");
+pub const Session = @import("io/session.zig").Session;
+pub const StreamEngine = @import("io/stream_engine.zig").StreamEngine;
 
 test {
     @import("std").testing.refAllDecls(@This());

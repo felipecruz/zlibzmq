@@ -19,6 +19,7 @@ const YPipeConflate = @import("../core/ypipe_conflate.zig");
 const Object = @import("../actor/object.zig").Object;
 const Command = @import("../actor/command.zig").Command;
 const SocketBase = @import("../sock/socket_base.zig").SocketBase;
+const Session = @import("../io/session.zig").Session;
 const Options = @import("../sock/options.zig").Options;
 
 const message_pipe_granularity = 256;
@@ -86,6 +87,34 @@ pub const UPipe = struct {
     }
 };
 
+/// Receiver of a pipe's events: the socket, or for network connections
+/// the session on the io-thread end (libzmq's i_pipe_events).
+pub const Sink = union(enum) {
+    socket: *SocketBase,
+    session: *Session,
+
+    fn readActivated(self: Sink, pipe: *Pipe) void {
+        switch (self) {
+            inline else => |s| s.readActivated(pipe),
+        }
+    }
+    fn writeActivated(self: Sink, pipe: *Pipe) void {
+        switch (self) {
+            inline else => |s| s.writeActivated(pipe),
+        }
+    }
+    fn hiccuped(self: Sink, pipe: *Pipe) void {
+        switch (self) {
+            inline else => |s| s.hiccuped(pipe),
+        }
+    }
+    fn pipeTerminated(self: Sink, pipe: *Pipe) void {
+        switch (self) {
+            inline else => |s| s.pipeTerminated(pipe),
+        }
+    }
+};
+
 pub const Pipe = struct {
     object: Object,
     in_pipe: ?*UPipe,
@@ -103,7 +132,7 @@ pub const Pipe = struct {
     /// Last read count reported by the peer.
     peers_msgs_read: u64 = 0,
     peer: ?*Pipe = null,
-    sink: ?*SocketBase = null,
+    sink: ?Sink = null,
     state: State = .active,
     /// Drain pending inbound messages before acknowledging termination.
     delay: bool = true,
@@ -179,7 +208,7 @@ pub const Pipe = struct {
         return @divTrunc(hwm + 1, 2);
     }
 
-    pub fn setEventSink(self: *Pipe, sink: *SocketBase) void {
+    pub fn setEventSink(self: *Pipe, sink: Sink) void {
         std.debug.assert(self.sink == null);
         self.sink = sink;
     }
@@ -329,6 +358,34 @@ pub const Pipe = struct {
         }
     }
 
+    /// The session lost its connection: give the peer a fresh queue for
+    /// our inbound direction, dropping messages not yet sent on the wire.
+    /// The old queue is freed by the peer, which owns its write end.
+    pub fn hiccup(self: *Pipe) void {
+        if (self.state != .active) return;
+        const in = UPipe.create(self.allocator(), self.conflate) catch @panic("out of memory");
+        self.in_pipe = in;
+        self.in_active = true;
+        self.object.sendHiccup(self.peer.?, in);
+    }
+
+    fn processHiccup(self: *Pipe, new_out: *UPipe) void {
+        // The read end of the old queue moved to this thread with the
+        // command: drain and free it.
+        const out = self.out_pipe.?;
+        _ = out.flush();
+        while (out.read()) |m| {
+            var msg = m;
+            if (!msg.hasMore()) self.msgs_written -%= 1;
+            msg.close() catch unreachable;
+        }
+        out.destroy(self.allocator());
+
+        self.out_pipe = new_out;
+        self.out_active = true;
+        if (self.state == .active) self.sink.?.hiccuped(self);
+    }
+
     /// Starts termination. With `delay`, pending inbound messages may still
     /// be read before the pipe goes away.
     pub fn terminate(self: *Pipe, delay: bool) void {
@@ -390,6 +447,7 @@ pub const Pipe = struct {
             .pipe_term => self.processPipeTerm(),
             .pipe_term_ack => self.processPipeTermAck(),
             .pipe_hwm => |h| self.setHwms(h.inhwm, h.outhwm),
+            .hiccup => |p| self.processHiccup(p),
             else => unreachable,
         }
     }

@@ -9,6 +9,9 @@ const std = @import("std");
 const Object = @import("object.zig").Object;
 const Options = @import("../sock/options.zig").Options;
 const SocketBase = @import("../sock/socket_base.zig").SocketBase;
+const Session = @import("../io/session.zig").Session;
+const Listener = @import("../io/listener.zig").Listener;
+const Connecter = @import("../io/connecter.zig").Connecter;
 
 pub const Own = struct {
     object: Object,
@@ -34,6 +37,19 @@ pub const Own = struct {
     pub fn processSeqnum(self: *Own) void {
         self.processed_seqnum += 1;
         self.checkTermAcks();
+    }
+
+    /// Makes `child` (created in another thread) ours and starts it: it is
+    /// plugged into its io thread and terminated together with us.
+    pub fn launchChild(self: *Own, child: *Own) void {
+        child.owner = self;
+        self.object.sendPlug(child, true);
+        self.object.sendOwn(self, child);
+    }
+
+    /// Terminates one of our children ahead of us (zmq_unbind/disconnect).
+    pub fn termChild(self: *Own, child: *Own) void {
+        self.processTermReq(child);
     }
 
     pub fn processTermReq(self: *Own, child: *Own) void {
@@ -72,6 +88,9 @@ pub const Own = struct {
     pub fn processTermDispatch(self: *Own, linger: i32) void {
         switch (self.object.kind) {
             .socket => SocketBase.fromOwn(self).processTerm(linger),
+            .session => Session.fromOwn(self).processTerm(linger),
+            .listener => Listener.fromOwn(self).processTerm(linger),
+            .connecter => Connecter.fromOwn(self).processTerm(linger),
             else => self.processTerm(linger),
         }
     }
@@ -115,6 +134,9 @@ pub const Own = struct {
         switch (self.object.kind) {
             // The socket is freed by the reaper once it notices `destroyed`.
             .socket => SocketBase.fromOwn(self).destroyed = true,
+            .session => Session.fromOwn(self).destroy(),
+            .listener => Listener.fromOwn(self).destroy(),
+            .connecter => Connecter.fromOwn(self).destroy(),
             else => unreachable,
         }
     }

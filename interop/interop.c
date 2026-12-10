@@ -1,0 +1,863 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+/* Wire interop between two libzmq implementations.
+ *
+ *   interop <peer-exe> [scenario-filter]
+ *   interop --side <scenario> <A|B> <bind|connect> <endpoint>
+ *   interop --whoami
+ *
+ * `zig build interop` compiles this file twice, once against zlibzmq and
+ * once against the reference C libzmq, and runs the zlibzmq build with the
+ * other as <peer-exe>. For every transport, scenario (socket pair), socket
+ * role and bind direction the driver starts two `--side` processes, one of
+ * each implementation, and checks that both exit 0. The binding side prints
+ * its resolved endpoint (ZMQ_LAST_ENDPOINT) on stdout so the driver can pass
+ * it to the connecting side.
+ *
+ * Only the public API is used. Every side checks payloads byte by byte, the
+ * frame boundaries and MORE flags, and the Socket-Type property the peer
+ * announced in its ZMTP handshake.
+ */
+
+#define _GNU_SOURCE
+#include <zmq.h>
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <netinet/in.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef INTEROP_IMPL
+#error "build with -DINTEROP_IMPL=\"<implementation name>\""
+#endif
+
+extern char **environ;
+
+/* ------------------------------------------------------------------ */
+/* Side process: failure reporting and helpers                         */
+
+static const char *g_scenario = "?";
+static char g_role = '?';
+
+static void die (const char *fmt, ...)
+{
+    va_list ap;
+    fprintf (stderr, "[%s %s %c] ", INTEROP_IMPL, g_scenario, g_role);
+    va_start (ap, fmt);
+    vfprintf (stderr, fmt, ap);
+    va_end (ap);
+    fprintf (stderr, " (errno %d: %s)\n", zmq_errno (),
+             zmq_strerror (zmq_errno ()));
+    exit (1);
+}
+
+static void msleep (int ms)
+{
+    struct timespec ts = {ms / 1000, (long) (ms % 1000) * 1000000L};
+    while (nanosleep (&ts, &ts) == -1 && errno == EINTR)
+        ;
+}
+
+static int64_t now_ms (void)
+{
+    struct timespec ts;
+    clock_gettime (CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void set_int (void *s, int option, int value)
+{
+    if (zmq_setsockopt (s, option, &value, sizeof value) == -1)
+        die ("setsockopt %d", option);
+}
+
+/* Frame sizes that hit the interesting encoder/decoder paths: empty, the
+ * one-byte/eight-byte size boundary at 255/256, the 8 KiB batch and
+ * receive buffers, and a large zero-copy frame. */
+static const size_t sizes[] = {0,    1,    7,    254,   255,  256,
+                               8191, 8192, 8193, 65536, 1000003};
+#define NSIZES (sizeof sizes / sizeof sizes[0])
+
+static unsigned char pattern (size_t i, unsigned seed)
+{
+    return (unsigned char) (i * 31 + seed * 7 + (i >> 8));
+}
+
+static void send_frame (void *s, const void *data, size_t size, int flags)
+{
+    if (zmq_send (s, data, size, flags) != (int) size)
+        die ("send %zu bytes", size);
+}
+
+static void send_str (void *s, const char *str, int flags)
+{
+    send_frame (s, str, strlen (str), flags);
+}
+
+static void send_payload (void *s, size_t size, unsigned seed, int flags)
+{
+    zmq_msg_t msg;
+    if (zmq_msg_init_size (&msg, size) == -1)
+        die ("msg_init_size");
+    unsigned char *data = (unsigned char *) zmq_msg_data (&msg);
+    for (size_t i = 0; i < size; i++)
+        data[i] = pattern (i, seed);
+    if (zmq_msg_send (&msg, s, flags) != (int) size)
+        die ("send payload %zu", size);
+}
+
+/* Receives one frame, checks the MORE flag and (when peer_type is given)
+ * the Socket-Type the peer announced. The caller closes the message. */
+static void recv_frame (void *s, zmq_msg_t *msg, int more, const char *peer_type)
+{
+    zmq_msg_init (msg);
+    if (zmq_msg_recv (msg, s, 0) == -1)
+        die ("recv");
+    if (zmq_msg_more (msg) != more)
+        die ("frame of %zu bytes has MORE=%d, expected %d",
+             zmq_msg_size (msg), zmq_msg_more (msg), more);
+    if (peer_type) {
+        const char *type = zmq_msg_gets (msg, "Socket-Type");
+        if (!type || strcmp (type, peer_type) != 0)
+            die ("peer Socket-Type is %s, expected %s", type ? type : "(none)",
+                 peer_type);
+    }
+}
+
+static void expect_frame (void *s,
+                          const void *data,
+                          size_t size,
+                          int more,
+                          const char *peer_type)
+{
+    zmq_msg_t msg;
+    recv_frame (s, &msg, more, peer_type);
+    if (zmq_msg_size (&msg) != size
+        || (size && memcmp (zmq_msg_data (&msg), data, size) != 0))
+        die ("unexpected frame of %zu bytes (expected %zu)",
+             zmq_msg_size (&msg), size);
+    zmq_msg_close (&msg);
+}
+
+static void expect_str (void *s, const char *str, int more, const char *peer_type)
+{
+    expect_frame (s, str, strlen (str), more, peer_type);
+}
+
+static void expect_payload (
+  void *s, size_t size, unsigned seed, int more, const char *peer_type)
+{
+    zmq_msg_t msg;
+    recv_frame (s, &msg, more, peer_type);
+    if (zmq_msg_size (&msg) != size)
+        die ("payload of %zu bytes, expected %zu", zmq_msg_size (&msg), size);
+    const unsigned char *data = (const unsigned char *) zmq_msg_data (&msg);
+    for (size_t i = 0; i < size; i++)
+        if (data[i] != pattern (i, seed))
+            die ("payload of %zu bytes differs at offset %zu", size, i);
+    zmq_msg_close (&msg);
+}
+
+/* Receives a frame and sends it straight back with the same MORE flag. */
+static int echo_frame (void *from, void *to, const char *peer_type)
+{
+    zmq_msg_t msg;
+    zmq_msg_init (&msg);
+    if (zmq_msg_recv (&msg, from, 0) == -1)
+        die ("recv for echo");
+    if (peer_type) {
+        const char *type = zmq_msg_gets (&msg, "Socket-Type");
+        if (!type || strcmp (type, peer_type) != 0)
+            die ("peer Socket-Type is %s, expected %s", type ? type : "(none)",
+                 peer_type);
+    }
+    const int more = zmq_msg_more (&msg);
+    if (zmq_msg_send (&msg, to, more ? ZMQ_SNDMORE : 0) == -1)
+        die ("echo send");
+    return more;
+}
+
+/* Socket monitor reporting the events in `mask` over an inproc PAIR. */
+static void *monitor_open (void *ctx, void *s, int mask)
+{
+    static int n;
+    char endpoint[64];
+    snprintf (endpoint, sizeof endpoint, "inproc://monitor-%d", n++);
+    if (zmq_socket_monitor (s, endpoint, mask) == -1)
+        die ("socket_monitor");
+    void *mon = zmq_socket (ctx, ZMQ_PAIR);
+    if (!mon || zmq_connect (mon, endpoint) == -1)
+        die ("monitor connect");
+    set_int (mon, ZMQ_LINGER, 0);
+    return mon;
+}
+
+/* Next monitor event, or 0 if none is queued. */
+static int monitor_poll (void *mon)
+{
+    zmq_msg_t msg;
+    zmq_msg_init (&msg);
+    if (zmq_msg_recv (&msg, mon, ZMQ_DONTWAIT) == -1) {
+        zmq_msg_close (&msg);
+        return 0;
+    }
+    uint16_t event;
+    memcpy (&event, zmq_msg_data (&msg), sizeof event);
+    zmq_msg_close (&msg);
+    zmq_msg_init (&msg);
+    zmq_msg_recv (&msg, mon, 0); /* endpoint frame */
+    zmq_msg_close (&msg);
+    return event;
+}
+
+static void monitor_close (void *s, void *mon)
+{
+    zmq_socket_monitor (s, NULL, 0);
+    zmq_close (mon);
+}
+
+/* ------------------------------------------------------------------ */
+/* Scenarios                                                            */
+
+typedef struct
+{
+    void *ctx;
+    void *s;
+    const char *peer; /* the peer's Socket-Type */
+} side_t;
+
+typedef struct
+{
+    const char *name;
+    int type[2]; /* socket types of roles A and B */
+    void (*setup) (side_t *, int role);
+    void (*run) (side_t *, int role);
+} scenario_t;
+
+/* Request/reply style exchange: role A sends sizes[i] with seed i, B echoes
+ * it. `envelope` frames (REQ delimiter, routing id) are handled by the
+ * scenario-specific wrappers below. */
+
+static void run_pair (side_t *x, int role)
+{
+    /* Each round trip is a three-frame message: a tag, a payload and an
+     * empty trailer; B echoes it frame by frame. */
+    for (unsigned i = 0; i < NSIZES; i++) {
+        if (role == 0) {
+            send_frame (x->s, &i, sizeof i, ZMQ_SNDMORE);
+            send_payload (x->s, sizes[i], i, ZMQ_SNDMORE);
+            send_frame (x->s, "", 0, 0);
+            expect_frame (x->s, &i, sizeof i, 1, x->peer);
+            expect_payload (x->s, sizes[i], i, 1, x->peer);
+            expect_frame (x->s, "", 0, 0, x->peer);
+        } else {
+            while (echo_frame (x->s, x->s, x->peer))
+                ;
+        }
+    }
+}
+
+static void run_req_rep (side_t *x, int role)
+{
+    for (unsigned i = 0; i < NSIZES; i++) {
+        if (role == 0) {
+            send_payload (x->s, sizes[i], i, 0);
+            expect_payload (x->s, sizes[i], i + 1, 0, x->peer);
+        } else {
+            expect_payload (x->s, sizes[i], i, 0, x->peer);
+            send_payload (x->s, sizes[i], i + 1, 0);
+        }
+    }
+}
+
+/* REQ talking to ROUTER: the ROUTER sees [routing-id, "", body]. */
+static void run_req_router (side_t *x, int role)
+{
+    for (unsigned i = 0; i < NSIZES; i++) {
+        if (role == 0) {
+            send_payload (x->s, sizes[i], i, 0);
+            expect_payload (x->s, sizes[i], i + 1, 0, x->peer);
+        } else {
+            zmq_msg_t id;
+            recv_frame (x->s, &id, 1, x->peer);
+            expect_frame (x->s, "", 0, 1, x->peer);
+            expect_payload (x->s, sizes[i], i, 0, x->peer);
+            if (zmq_msg_send (&id, x->s, ZMQ_SNDMORE) == -1)
+                die ("send routing id");
+            send_frame (x->s, "", 0, ZMQ_SNDMORE);
+            send_payload (x->s, sizes[i], i + 1, 0);
+        }
+    }
+}
+
+/* DEALER talking to REP: the DEALER adds and strips the empty delimiter. */
+static void run_dealer_rep (side_t *x, int role)
+{
+    for (unsigned i = 0; i < NSIZES; i++) {
+        if (role == 0) {
+            send_frame (x->s, "", 0, ZMQ_SNDMORE);
+            send_payload (x->s, sizes[i], i, 0);
+            expect_frame (x->s, "", 0, 1, x->peer);
+            expect_payload (x->s, sizes[i], i + 1, 0, x->peer);
+        } else {
+            expect_payload (x->s, sizes[i], i, 0, x->peer);
+            send_payload (x->s, sizes[i], i + 1, 0);
+        }
+    }
+}
+
+static void setup_dealer_router (side_t *x, int role)
+{
+    if (role == 0 && zmq_setsockopt (x->s, ZMQ_ROUTING_ID, "dealer-A", 8) == -1)
+        die ("set routing id");
+}
+
+/* DEALER with an explicit routing id talking to ROUTER: the ROUTER must
+ * see the id the DEALER announced in its handshake. */
+static void run_dealer_router (side_t *x, int role)
+{
+    for (unsigned i = 0; i < NSIZES; i++) {
+        if (role == 0) {
+            send_payload (x->s, sizes[i], i, ZMQ_SNDMORE);
+            send_str (x->s, "end", 0);
+            expect_payload (x->s, sizes[i], i + 1, 1, x->peer);
+            expect_str (x->s, "end", 0, x->peer);
+        } else {
+            expect_str (x->s, "dealer-A", 1, x->peer);
+            expect_payload (x->s, sizes[i], i, 1, x->peer);
+            expect_str (x->s, "end", 0, x->peer);
+            send_str (x->s, "dealer-A", ZMQ_SNDMORE);
+            send_payload (x->s, sizes[i], i + 1, ZMQ_SNDMORE);
+            send_str (x->s, "end", 0);
+        }
+    }
+}
+
+static void setup_router_router (side_t *x, int role)
+{
+    const char *id = role == 0 ? "router-A" : "router-B";
+    if (zmq_setsockopt (x->s, ZMQ_ROUTING_ID, id, strlen (id)) == -1)
+        die ("set routing id");
+    set_int (x->s, ZMQ_ROUTER_MANDATORY, 1);
+}
+
+/* Two ROUTERs with known ids: A retries until the handshake has made
+ * router-B routable (ROUTER_MANDATORY reports EHOSTUNREACH until then). */
+static void run_router_router (side_t *x, int role)
+{
+    if (role == 0) {
+        const int64_t deadline = now_ms () + 5000;
+        while (zmq_send (x->s, "router-B", 8, ZMQ_SNDMORE | ZMQ_DONTWAIT)
+               == -1) {
+            if (zmq_errno () != EHOSTUNREACH || now_ms () > deadline)
+                die ("send to router-B");
+            msleep (5);
+        }
+        send_str (x->s, "hello", 0);
+        expect_str (x->s, "router-B", 1, x->peer);
+        expect_str (x->s, "world", 0, x->peer);
+    } else {
+        expect_str (x->s, "router-A", 1, x->peer);
+        expect_str (x->s, "hello", 0, x->peer);
+        send_str (x->s, "router-A", ZMQ_SNDMORE);
+        send_str (x->s, "world", 0);
+    }
+}
+
+static void run_dealer_dealer (side_t *x, int role)
+{
+    run_pair (x, role);
+}
+
+/* PUSH streams every size several times; PULL checks order and content.
+ * The PUSH side relies on ZMQ_LINGER to flush before it exits. */
+static void run_push_pull (side_t *x, int role)
+{
+    for (unsigned round = 0; round < 10; round++)
+        for (unsigned i = 0; i < NSIZES; i++) {
+            if (role == 0)
+                send_payload (x->s, sizes[i], round * 100 + i, 0);
+            else
+                expect_payload (x->s, sizes[i], round * 100 + i, 0, x->peer);
+        }
+}
+
+/* Publish/subscribe. B subscribes to "T"; A publishes "T<seq>" and
+ * "X<seq>" pairs, and B must only see the T messages, in order.
+ *
+ * An XPUB publisher first waits for the subscription to arrive (checking
+ * its wire format), then publishes exactly 50 messages that B must all
+ * receive. A PUB publisher cannot see subscriptions, so it publishes until
+ * the subscriber disconnects, and B checks 20 consecutive messages. */
+#define PUB_COUNT 50
+#define SUB_COUNT 20
+
+static int socket_type (void *s)
+{
+    int type;
+    size_t len = sizeof type;
+    if (zmq_getsockopt (s, ZMQ_TYPE, &type, &len) == -1)
+        die ("getsockopt ZMQ_TYPE");
+    return type;
+}
+
+static void setup_sub (side_t *x, int role)
+{
+    if (role == 1 && socket_type (x->s) == ZMQ_SUB
+        && zmq_setsockopt (x->s, ZMQ_SUBSCRIBE, "T", 1) == -1)
+        die ("subscribe");
+}
+
+static void publish (void *s, unsigned seq)
+{
+    char buf[16];
+    snprintf (buf, sizeof buf, "X%u", seq);
+    send_str (s, buf, 0);
+    snprintf (buf, sizeof buf, "T%u", seq);
+    send_str (s, buf, 0);
+}
+
+static void run_pubsub (side_t *x, int role)
+{
+    if (role == 0) {
+        if (socket_type (x->s) == ZMQ_XPUB) {
+            expect_str (x->s, "\x01T", 0, x->peer);
+            for (unsigned seq = 0; seq < PUB_COUNT; seq++)
+                publish (x->s, seq);
+            return;
+        }
+        void *mon = monitor_open (x->ctx, x->s, ZMQ_EVENT_DISCONNECTED);
+        const int64_t deadline = now_ms () + 10000;
+        for (unsigned seq = 0; monitor_poll (mon) != ZMQ_EVENT_DISCONNECTED;
+             seq++) {
+            if (now_ms () > deadline)
+                die ("subscriber never disconnected");
+            publish (x->s, seq);
+            msleep (2);
+        }
+        monitor_close (x->s, mon);
+        return;
+    }
+
+    if (socket_type (x->s) == ZMQ_XSUB)
+        send_frame (x->s, "\x01T", 2, 0);
+    const int from_xpub = strcmp (x->peer, "XPUB") == 0;
+    const unsigned count = from_xpub ? PUB_COUNT : SUB_COUNT;
+    unsigned first = 0;
+    for (unsigned n = 0; n < count; n++) {
+        zmq_msg_t msg;
+        recv_frame (x->s, &msg, 0, x->peer);
+        char buf[16] = {0};
+        const size_t size = zmq_msg_size (&msg);
+        memcpy (buf, zmq_msg_data (&msg), size < 15 ? size : 15);
+        zmq_msg_close (&msg);
+        if (buf[0] != 'T')
+            die ("received unsubscribed message %s", buf);
+        const unsigned seq = (unsigned) strtoul (buf + 1, NULL, 10);
+        if (n == 0)
+            first = from_xpub ? 0 : seq;
+        if (seq != first + n)
+            die ("message %s out of order, expected T%u", buf, first + n);
+    }
+}
+
+/* Heartbeats: role A pings every 50 ms and drops the connection if it
+ * hears nothing for 250 ms; B only answers. After an idle period well past
+ * the timeout the connection must still be the original one. */
+static void setup_heartbeat (side_t *x, int role)
+{
+    if (role == 0) {
+        set_int (x->s, ZMQ_HEARTBEAT_IVL, 50);
+        set_int (x->s, ZMQ_HEARTBEAT_TIMEOUT, 250);
+    }
+}
+
+static void run_heartbeat (side_t *x, int role)
+{
+    void *mon = monitor_open (x->ctx, x->s, ZMQ_EVENT_DISCONNECTED);
+    if (role == 0) {
+        send_str (x->s, "1", 0);
+        expect_str (x->s, "1", 0, x->peer);
+        msleep (750);
+        if (monitor_poll (mon) == ZMQ_EVENT_DISCONNECTED)
+            die ("heartbeat timeout dropped an idle connection");
+        send_str (x->s, "2", 0);
+        expect_str (x->s, "2", 0, x->peer);
+    } else {
+        echo_frame (x->s, x->s, x->peer);
+        echo_frame (x->s, x->s, x->peer);
+        if (monitor_poll (mon) == ZMQ_EVENT_DISCONNECTED)
+            die ("connection dropped while idle");
+    }
+    monitor_close (x->s, mon);
+}
+
+/* Raw TCP/IPC between two STREAM sockets: each side first sees the
+ * [id, ""] connect notification, then A sends "ping" and B answers "pong".
+ * The bytes may arrive in pieces, so both sides reassemble. */
+static void stream_expect (void *s, const char *text)
+{
+    char buf[16];
+    size_t got = 0;
+    const size_t want = strlen (text);
+    while (got < want) {
+        zmq_msg_t id;
+        recv_frame (s, &id, 1, NULL);
+        zmq_msg_close (&id);
+        zmq_msg_t data;
+        recv_frame (s, &data, 0, NULL);
+        const size_t size = zmq_msg_size (&data);
+        if (size == 0 || got + size > want)
+            die ("unexpected %zu-byte stream chunk", size);
+        memcpy (buf + got, zmq_msg_data (&data), size);
+        got += size;
+        zmq_msg_close (&data);
+    }
+    if (memcmp (buf, text, want) != 0)
+        die ("stream received %.*s, expected %s", (int) want, buf, text);
+}
+
+static void run_stream (side_t *x, int role)
+{
+    zmq_msg_t id;
+    recv_frame (x->s, &id, 1, NULL);
+    expect_frame (x->s, "", 0, 0, NULL);
+    if (role == 0) {
+        if (zmq_msg_send (&id, x->s, ZMQ_SNDMORE) == -1)
+            die ("send stream id");
+        send_str (x->s, "ping", 0);
+        stream_expect (x->s, "pong");
+    } else {
+        stream_expect (x->s, "ping");
+        if (zmq_msg_send (&id, x->s, ZMQ_SNDMORE) == -1)
+            die ("send stream id");
+        send_str (x->s, "pong", 0);
+    }
+}
+
+static const scenario_t scenarios[] = {
+  {"pair", {ZMQ_PAIR, ZMQ_PAIR}, NULL, run_pair},
+  {"req-rep", {ZMQ_REQ, ZMQ_REP}, NULL, run_req_rep},
+  {"req-router", {ZMQ_REQ, ZMQ_ROUTER}, NULL, run_req_router},
+  {"dealer-rep", {ZMQ_DEALER, ZMQ_REP}, NULL, run_dealer_rep},
+  {"dealer-router", {ZMQ_DEALER, ZMQ_ROUTER}, setup_dealer_router,
+   run_dealer_router},
+  {"dealer-dealer", {ZMQ_DEALER, ZMQ_DEALER}, NULL, run_dealer_dealer},
+  {"router-router", {ZMQ_ROUTER, ZMQ_ROUTER}, setup_router_router,
+   run_router_router},
+  {"push-pull", {ZMQ_PUSH, ZMQ_PULL}, NULL, run_push_pull},
+  {"pub-sub", {ZMQ_PUB, ZMQ_SUB}, setup_sub, run_pubsub},
+  {"pub-xsub", {ZMQ_PUB, ZMQ_XSUB}, setup_sub, run_pubsub},
+  {"xpub-sub", {ZMQ_XPUB, ZMQ_SUB}, setup_sub, run_pubsub},
+  {"xpub-xsub", {ZMQ_XPUB, ZMQ_XSUB}, setup_sub, run_pubsub},
+  {"heartbeat", {ZMQ_PAIR, ZMQ_PAIR}, setup_heartbeat, run_heartbeat},
+  {"stream", {ZMQ_STREAM, ZMQ_STREAM}, NULL, run_stream},
+};
+#define NSCENARIOS (sizeof scenarios / sizeof scenarios[0])
+
+static const char *type_name (int type)
+{
+    switch (type) {
+        case ZMQ_PAIR: return "PAIR";
+        case ZMQ_PUB: return "PUB";
+        case ZMQ_SUB: return "SUB";
+        case ZMQ_REQ: return "REQ";
+        case ZMQ_REP: return "REP";
+        case ZMQ_DEALER: return "DEALER";
+        case ZMQ_ROUTER: return "ROUTER";
+        case ZMQ_PULL: return "PULL";
+        case ZMQ_PUSH: return "PUSH";
+        case ZMQ_XPUB: return "XPUB";
+        case ZMQ_XSUB: return "XSUB";
+        case ZMQ_STREAM: return "STREAM";
+        default: return "?";
+    }
+}
+
+static const scenario_t *find_scenario (const char *name)
+{
+    for (size_t i = 0; i < NSCENARIOS; i++)
+        if (strcmp (scenarios[i].name, name) == 0)
+            return &scenarios[i];
+    return NULL;
+}
+
+static int run_side (const char *name,
+                     const char *role_arg,
+                     const char *mode,
+                     const char *endpoint)
+{
+    const scenario_t *sc = find_scenario (name);
+    if (!sc || (strcmp (role_arg, "A") != 0 && strcmp (role_arg, "B") != 0)) {
+        fprintf (stderr, "unknown scenario or role: %s %s\n", name, role_arg);
+        return 2;
+    }
+    g_scenario = sc->name;
+    g_role = role_arg[0];
+    const int role = role_arg[0] - 'A';
+
+    side_t x;
+    x.ctx = zmq_ctx_new ();
+    if (!x.ctx)
+        die ("ctx_new");
+    x.s = zmq_socket (x.ctx, sc->type[role]);
+    if (!x.s)
+        die ("socket");
+    x.peer = sc->type[1 - role] == ZMQ_STREAM ? NULL
+                                               : type_name (sc->type[1 - role]);
+    set_int (x.s, ZMQ_RCVTIMEO, 5000);
+    set_int (x.s, ZMQ_SNDTIMEO, 5000);
+    set_int (x.s, ZMQ_LINGER, 5000);
+    if (strncmp (endpoint, "tcp://[", 7) == 0)
+        set_int (x.s, ZMQ_IPV6, 1);
+    if (sc->setup)
+        sc->setup (&x, role);
+
+    if (strcmp (mode, "bind") == 0) {
+        if (zmq_bind (x.s, endpoint) == -1)
+            die ("bind %s", endpoint);
+        char last[256];
+        size_t len = sizeof last;
+        if (zmq_getsockopt (x.s, ZMQ_LAST_ENDPOINT, last, &len) == -1)
+            die ("getsockopt ZMQ_LAST_ENDPOINT");
+        printf ("%s\n", last);
+        fflush (stdout);
+    } else if (zmq_connect (x.s, endpoint) == -1)
+        die ("connect %s", endpoint);
+
+    sc->run (&x, role);
+
+    if (zmq_close (x.s) == -1)
+        die ("close");
+    if (zmq_ctx_term (x.ctx) == -1)
+        die ("ctx_term");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Driver                                                               */
+
+static pid_t spawn (const char *exe, char *const argv[], int *stdout_fd)
+{
+    int fds[2] = {-1, -1};
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init (&actions);
+    if (stdout_fd) {
+        if (pipe (fds) == -1) {
+            perror ("pipe");
+            exit (2);
+        }
+        posix_spawn_file_actions_adddup2 (&actions, fds[1], STDOUT_FILENO);
+        posix_spawn_file_actions_addclose (&actions, fds[0]);
+        posix_spawn_file_actions_addclose (&actions, fds[1]);
+    }
+    pid_t pid;
+    const int rc = posix_spawn (&pid, exe, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy (&actions);
+    if (stdout_fd) {
+        close (fds[1]);
+        *stdout_fd = fds[0];
+    }
+    if (rc != 0) {
+        fprintf (stderr, "spawn %s: %s\n", exe, strerror (rc));
+        exit (2);
+    }
+    return pid;
+}
+
+/* Reads one line from fd within timeout_ms; returns 0 on success. */
+static int read_line (int fd, char *buf, size_t size, int timeout_ms)
+{
+    size_t len = 0;
+    const int64_t deadline = now_ms () + timeout_ms;
+    while (len + 1 < size) {
+        struct pollfd p = {fd, POLLIN, 0};
+        const int64_t left = deadline - now_ms ();
+        if (left <= 0 || poll (&p, 1, (int) left) <= 0)
+            return -1;
+        char c;
+        if (read (fd, &c, 1) != 1)
+            return -1;
+        if (c == '\n') {
+            buf[len] = 0;
+            return 0;
+        }
+        buf[len++] = c;
+    }
+    return -1;
+}
+
+/* Waits for pid until deadline, then kills it. Returns its exit status, or
+ * -1 if it had to be killed or died from a signal. */
+static int reap (pid_t pid, int64_t deadline)
+{
+    int status;
+    for (;;) {
+        const pid_t rc = waitpid (pid, &status, WNOHANG);
+        if (rc == pid)
+            return WIFEXITED (status) ? WEXITSTATUS (status) : -1;
+        if (rc == -1 && errno != EINTR)
+            return -1;
+        if (now_ms () > deadline) {
+            kill (pid, SIGKILL);
+            waitpid (pid, &status, 0);
+            fprintf (stderr, "  (process %d timed out)\n", (int) pid);
+            return -1;
+        }
+        msleep (5);
+    }
+}
+
+static int ipv6_available (void)
+{
+    const int fd = socket (AF_INET6, SOCK_STREAM, 0);
+    if (fd == -1)
+        return 0;
+    struct sockaddr_in6 addr;
+    memset (&addr, 0, sizeof addr);
+    addr.sin6_family = AF_INET6;
+    addr.sin6_addr = in6addr_loopback;
+    const int ok = bind (fd, (struct sockaddr *) &addr, sizeof addr) == 0;
+    close (fd);
+    return ok;
+}
+
+/* Prints which library implements zmq_version in this process. */
+static int whoami (void)
+{
+    int major, minor, patch;
+    zmq_version (&major, &minor, &patch);
+    Dl_info info;
+    const char *path = dladdr ((void *) zmq_version, &info) && info.dli_fname
+                         ? info.dli_fname
+                         : "?";
+    printf ("%s %d.%d.%d %s\n", INTEROP_IMPL, major, minor, patch, path);
+    return 0;
+}
+
+static int capture_whoami (const char *exe, char *buf, size_t size)
+{
+    char *argv[] = {(char *) exe, "--whoami", NULL};
+    int fd;
+    const pid_t pid = spawn (exe, argv, &fd);
+    const int rc = read_line (fd, buf, size, 5000);
+    close (fd);
+    return reap (pid, now_ms () + 5000) == 0 && rc == 0 ? 0 : -1;
+}
+
+typedef struct
+{
+    const char *name;
+    const char *endpoint;
+} transport_t;
+
+static int drive (const char *self, const char *peer, const char *filter)
+{
+    char me[512], them[512];
+    if (capture_whoami (self, me, sizeof me) || capture_whoami (peer, them, sizeof them)) {
+        fprintf (stderr, "cannot run %s --whoami or %s --whoami\n", self, peer);
+        return 2;
+    }
+    printf ("local: %s\npeer:  %s\n", me, them);
+    /* Make sure the two builds really link different libraries. */
+    if (strcmp (strrchr (me, ' '), strrchr (them, ' ')) == 0) {
+        fprintf (stderr, "both sides use the same library\n");
+        return 2;
+    }
+    const char *local_name = INTEROP_IMPL;
+    const char *peer_name = them;
+    *strchr (them, ' ') = 0;
+
+    transport_t transports[3] = {{"tcp", "tcp://127.0.0.1:*"},
+                                 {"ipc", "ipc://*"},
+                                 {"tcp6", "tcp://[::1]:*"}};
+    const size_t ntransports = ipv6_available () ? 3 : 2;
+    if (ntransports == 2)
+        printf ("IPv6 loopback unavailable, skipping tcp6\n");
+
+    int runs = 0, failures = 0;
+    for (size_t t = 0; t < ntransports; t++)
+        for (size_t i = 0; i < NSCENARIOS; i++) {
+            const scenario_t *sc = &scenarios[i];
+            if (filter && !strstr (sc->name, filter))
+                continue;
+            for (int local_role = 0; local_role < 2; local_role++)
+                for (int local_binds = 1; local_binds >= 0; local_binds--) {
+                    const char *roles[2] = {"A", "B"};
+                    const char *binder_exe = local_binds ? self : peer;
+                    const char *connecter_exe = local_binds ? peer : self;
+                    const int binder_role =
+                      local_binds ? local_role : 1 - local_role;
+                    char *bind_argv[] = {(char *) binder_exe,
+                                         "--side",
+                                         (char *) sc->name,
+                                         (char *) roles[binder_role],
+                                         "bind",
+                                         (char *) transports[t].endpoint,
+                                         NULL};
+                    int out;
+                    const int64_t deadline = now_ms () + 30000;
+                    const pid_t binder = spawn (binder_exe, bind_argv, &out);
+                    char endpoint[256];
+                    int ok = read_line (out, endpoint, sizeof endpoint, 5000) == 0;
+                    close (out);
+                    int connecter_rc = -1;
+                    if (ok) {
+                        char *connect_argv[] = {
+                          (char *) connecter_exe,  "--side",
+                          (char *) sc->name,       (char *) roles[1 - binder_role],
+                          "connect",               endpoint,
+                          NULL};
+                        const pid_t connecter =
+                          spawn (connecter_exe, connect_argv, NULL);
+                        connecter_rc = reap (connecter, deadline);
+                    }
+                    const int binder_rc = reap (binder, deadline);
+                    ok = ok && binder_rc == 0 && connecter_rc == 0;
+                    runs++;
+                    failures += !ok;
+                    printf ("%s %-13s %-4s %s %s %s:%-6s <-> %s %s %s:%s\n",
+                            ok ? "ok  " : "FAIL", sc->name, transports[t].name,
+                            local_name, local_binds ? "bind   " : "connect",
+                            roles[local_role], type_name (sc->type[local_role]),
+                            peer_name, local_binds ? "connect" : "bind   ",
+                            roles[1 - local_role],
+                            type_name (sc->type[1 - local_role]));
+                    fflush (stdout);
+                }
+        }
+    printf ("%d/%d interop runs passed\n", runs - failures, runs);
+    return failures ? 1 : 0;
+}
+
+int main (int argc, char *argv[])
+{
+    if (argc == 2 && strcmp (argv[1], "--whoami") == 0)
+        return whoami ();
+    if (argc == 6 && strcmp (argv[1], "--side") == 0)
+        return run_side (argv[2], argv[3], argv[4], argv[5]);
+    if (argc == 2 || argc == 3) {
+        char self[4096];
+        if (!realpath (argv[0], self)) {
+            perror (argv[0]);
+            return 2;
+        }
+        return drive (self, argv[1], argc == 3 ? argv[2] : NULL);
+    }
+    fprintf (stderr,
+             "usage: %s <peer-exe> [scenario-filter]\n"
+             "       %s --side <scenario> <A|B> <bind|connect> <endpoint>\n"
+             "       %s --whoami\n",
+             argv[0], argv[0], argv[0]);
+    return 2;
+}

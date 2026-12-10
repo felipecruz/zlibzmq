@@ -317,6 +317,22 @@ pub const Ctx = struct {
         if (self.terminating and self.sockets.items.len == 0) self.reaper.?.stop();
     }
 
+    /// The least loaded io thread allowed by `affinity` (a bitmask of io
+    /// thread indices; 0 = any), or null if there are none.
+    pub fn chooseIoThread(self: *Ctx, affinity: u64) ?*IoThread {
+        var selected: ?*IoThread = null;
+        var min_load: i32 = 0;
+        for (self.io_threads.items, 0..) |t, i| {
+            if (affinity != 0 and (i >= 64 or affinity & (@as(u64, 1) << @intCast(i)) == 0)) continue;
+            const load = t.getLoad();
+            if (selected == null or load < min_load) {
+                selected = t;
+                min_load = load;
+            }
+        }
+        return selected;
+    }
+
     pub fn sendCommand(self: *Ctx, tid: u32, cmd: Command) void {
         self.slots[tid].?.send(cmd) catch @panic("out of memory");
     }

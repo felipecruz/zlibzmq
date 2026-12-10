@@ -91,6 +91,9 @@ jobs:
         # Draft builds would need the draft socket types (Phase 6).
         if: ${{ !matrix.draft }}
         run: zig build pyzmq --summary all
+      - name: czmq selftests against zlibzmq
+        if: ${{ !matrix.draft }}
+        run: zig build czmq --summary all
 
   tsan:
     name: tsan (${{ matrix.os }})

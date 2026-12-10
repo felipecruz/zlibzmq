@@ -310,6 +310,17 @@ pub fn build(b: *std.Build) void {
     run_pyzmq.has_side_effects = true;
     run_pyzmq.step.dependOn(b.getInstallStep());
     b.step("pyzmq", "Build pyzmq against zlibzmq and run its test suite (args: -- [pytest args])").dependOn(&run_pyzmq.step);
+
+    // czmq likewise, with its selftests (fetches czmq; needs cmake).
+    const run_czmq = b.addSystemCommand(&.{ "sh", "downstream/czmq.sh" });
+    run_czmq.setCwd(b.path("."));
+    run_czmq.addDirectoryArg(.{ .relative = .{ .base = .install_prefix } });
+    _ = run_czmq.addOutputDirectoryArg("czmq");
+    run_czmq.addPassthruArgs();
+    run_czmq.expectExitCode(0);
+    run_czmq.has_side_effects = true;
+    run_czmq.step.dependOn(b.getInstallStep());
+    b.step("czmq", "Build czmq against zlibzmq and run its selftests (args: -- [test names])").dependOn(&run_czmq.step);
 }
 
 fn interopExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, impl: []const u8) *std.Build.Step.Compile {

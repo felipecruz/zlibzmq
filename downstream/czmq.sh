@@ -28,9 +28,11 @@ prefix=$(cd "$1" && pwd -P)
 work=$2
 shift 2
 
+# czmq's zactor.c calls pthread_setname_np without defining _GNU_SOURCE,
+# which newer GCCs reject (implicit declaration) whatever the libzmq.
 case $(uname -s) in
-Darwin) lib=$prefix/lib/libzmq.dylib ;;
-*) lib=$prefix/lib/libzmq.so ;;
+Darwin) lib=$prefix/lib/libzmq.dylib cflags= ;;
+*) lib=$prefix/lib/libzmq.so cflags=-D_GNU_SOURCE ;;
 esac
 
 rm -rf "$work"
@@ -45,7 +47,7 @@ git -C src -c advice.detachedHead=false checkout -q FETCH_HEAD
 # libzmq), and no optional dependencies (their include directories could
 # carry a system zmq.h).
 PKG_CONFIG_LIBDIR=/nonexistent cmake -S src -B build -DCMAKE_BUILD_TYPE=Release \
-    -DENABLE_DRAFTS=OFF \
+    -DENABLE_DRAFTS=OFF -DCMAKE_C_FLAGS="$cflags" \
     -Dlibzmq_INCLUDE_DIRS="$prefix/include" -Dlibzmq_LIBRARIES="$lib" \
     -DCMAKE_BUILD_RPATH="$prefix/lib" \
     -DCZMQ_WITH_UUID=OFF -DCZMQ_WITH_SYSTEMD=OFF -DCZMQ_WITH_LZ4=OFF \

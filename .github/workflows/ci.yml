@@ -59,12 +59,19 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
           cache-key: draft-${{ matrix.draft }}
+      - name: Install libsodium (test_security_curve builds CURVE commands with it)
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            .github/scripts/apt-install.sh libsodium-dev pkg-config
+          else
+            brew install libsodium pkg-config
+          fi
       - name: Build
         run: zig build -Ddraft=${{ matrix.draft }}
       - name: Unit tests
         run: zig build test -Ddraft=${{ matrix.draft }}
       - name: Upstream conformance tests
-        run: zig build conformance -Ddraft=${{ matrix.draft }} -Dlibzmq=libzmq-ref --summary all
+        run: zig build conformance -Ddraft=${{ matrix.draft }} -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
       - name: C example through the shared library
         run: zig build example-reqrep -Ddraft=${{ matrix.draft }}
       - name: Upstream fuzz tests over a generated corpus
@@ -72,15 +79,7 @@ jobs:
       - name: Install the reference C libzmq
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update
-            # Some ubuntu-26.04 images ship without the Ubuntu archive in
-            # their apt sources (only packages.microsoft.com).
-            if ! apt-cache show libzmq3-dev > /dev/null 2>&1; then
-              echo "deb http://archive.ubuntu.com/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") main universe" |
-                sudo tee /etc/apt/sources.list.d/ubuntu-archive.list
-              sudo apt-get update
-            fi
-            sudo apt-get install -y libzmq3-dev pkg-config
+            .github/scripts/apt-install.sh libzmq3-dev pkg-config
           else
             brew install zeromq
           fi
@@ -119,10 +118,17 @@ jobs:
       # relative and breaks for tests run from a scratch directory.
       - name: Move the global Zig cache out of the workspace
         run: echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-global-cache" >> "$GITHUB_ENV"
+      - name: Install libsodium (test_security_curve builds CURVE commands with it)
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            .github/scripts/apt-install.sh libsodium-dev pkg-config
+          else
+            brew install libsodium pkg-config
+          fi
       - name: Unit tests under ThreadSanitizer
         run: zig build test -Dtsan=true
       - name: Conformance tests under ThreadSanitizer
-        run: zig build conformance -Dtsan=true -Dlibzmq=libzmq-ref --summary all
+        run: zig build conformance -Dtsan=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
 
   cross:
     name: cross-compile

@@ -557,19 +557,20 @@ static void zap_reply (void *zap,
     send_frame (zap, "", 0, 0);
 }
 
-/* Reads one request frame into buf (NUL-terminated); 0 on ETERM. */
-static int zap_frame (void *zap, char *buf, size_t size)
-{
-    const int n = zmq_recv (zap, buf, size - 1, 0);
-    if (n == -1) {
-        if (zmq_errno () == ETERM)
-            return 0;
-        die ("zap recv");
-    }
-    buf[(size_t) n < size - 1 ? (size_t) n : size - 1] = 0;
-    return 1;
-}
+/* CURVE keys: the server pair is the published one from libzmq's
+ * test_sodium; the client pair was made with zmq_curve_keypair. */
+static const char curve_server_public[] =
+  "Yne@$w-vo<fVvi]a<NY6T1ed:M$fCG*[IaLV{hID";
+static const char curve_server_secret[] =
+  "D:)Q[IlAW!ahhC2ac:9*A}h:p?([4%wOTJ%JR%cs";
+static const char curve_client_public[] =
+  "ImM*iwvA::ce0KVR(Tmp2(4^HH*DkEd>wd)Uv%n1";
+static const char curve_client_secret[] =
+  "tgkoUo&bfs%n6mEwW2qvCxXPHQ7!xA[3ta[w{D2(";
+static const char curve_user_id[] = "curve-client";
 
+/* ZAP handler: accepts PLAIN admin/secret and the CURVE client key above,
+ * answering 400 to anything else. */
 static void *zap_handler (void *ctx)
 {
     void *zap = zmq_socket (ctx, ZMQ_REP);
@@ -577,21 +578,52 @@ static void *zap_handler (void *ctx)
         die ("zap bind");
     for (;;) {
         /* version, request id, domain, address, routing id, mechanism,
-         * username, password */
+         * credentials... */
         char f[8][256];
-        int i;
-        for (i = 0; i < 8; i++)
-            if (!zap_frame (zap, f[i], sizeof f[i]))
-                goto done;
-        const int ok = strcmp (f[0], "1.0") == 0
-                       && strcmp (f[5], "PLAIN") == 0
-                       && strcmp (f[6], plain_user) == 0
-                       && strcmp (f[7], plain_password) == 0;
-        zap_reply (zap, f[1], ok ? "200" : "400", ok ? plain_user_id : "");
+        size_t len[8];
+        int n = 0, more = 1;
+        while (more) {
+            char buf[256];
+            const int rc = zmq_recv (zap, buf, sizeof buf, 0);
+            if (rc == -1) {
+                if (zmq_errno () == ETERM)
+                    goto done;
+                die ("zap recv");
+            }
+            if (n < 8) {
+                len[n] = (size_t) rc < sizeof buf ? (size_t) rc : sizeof buf;
+                memcpy (f[n], buf, len[n]);
+                f[n][len[n] < sizeof f[n] ? len[n] : sizeof f[n] - 1] = 0;
+                n++;
+            }
+            size_t optlen = sizeof more;
+            zmq_getsockopt (zap, ZMQ_RCVMORE, &more, &optlen);
+        }
+        const char *user = NULL;
+        if (n == 8 && strcmp (f[0], "1.0") == 0 && strcmp (f[5], "PLAIN") == 0
+            && strcmp (f[6], plain_user) == 0
+            && strcmp (f[7], plain_password) == 0)
+            user = plain_user_id;
+        if (n == 7 && strcmp (f[0], "1.0") == 0 && strcmp (f[5], "CURVE") == 0
+            && len[6] == 32) {
+            char key[41];
+            zmq_z85_encode (key, (uint8_t *) f[6], 32);
+            if (strcmp (key, curve_client_public) == 0)
+                user = curve_user_id;
+        }
+        zap_reply (zap, n > 1 ? f[1] : "", user ? "200" : "400",
+                   user ? user : "");
     }
 done:
     zmq_close (zap);
     return NULL;
+}
+
+static void start_zap_handler (side_t *x)
+{
+    if (pthread_create (&x->zap, NULL, zap_handler, x->ctx) != 0)
+        die ("pthread_create");
+    x->has_zap = 1;
 }
 
 static void setup_plain_common (side_t *x, int role, const char *password)
@@ -605,9 +637,7 @@ static void setup_plain_common (side_t *x, int role, const char *password)
                  == -1)
             die ("setsockopt PLAIN credentials");
     } else {
-        if (pthread_create (&x->zap, NULL, zap_handler, x->ctx) != 0)
-            die ("pthread_create");
-        x->has_zap = 1;
+        start_zap_handler (x);
         set_int (x->s, ZMQ_PLAIN_SERVER, 1);
         if (zmq_setsockopt (x->s, ZMQ_ZAP_DOMAIN, "interop", 7) == -1)
             die ("setsockopt ZMQ_ZAP_DOMAIN");
@@ -629,7 +659,7 @@ static void setup_plain_denied (side_t *x, int role)
                              | ZMQ_EVENT_DISCONNECTED);
 }
 
-static void run_plain (side_t *x, int role)
+static void run_authenticated_echo (side_t *x, int role, const char *user)
 {
     for (unsigned i = 0; i < NSIZES; i++) {
         if (role == 0) {
@@ -641,14 +671,19 @@ static void run_plain (side_t *x, int role)
             zmq_msg_t msg;
             recv_frame (x->s, &msg, 0, x->peer);
             const char *user_id = zmq_msg_gets (&msg, "User-Id");
-            if (!user_id || strcmp (user_id, plain_user_id) != 0)
+            if (!user_id || strcmp (user_id, user) != 0)
                 die ("User-Id is \"%s\", expected \"%s\"",
-                     user_id ? user_id : "(none)", plain_user_id);
+                     user_id ? user_id : "(none)", user);
             if (zmq_msg_send (&id, x->s, ZMQ_SNDMORE) == -1
                 || zmq_msg_send (&msg, x->s, 0) == -1)
                 die ("echo send");
         }
     }
+}
+
+static void run_plain (side_t *x, int role)
+{
+    run_authenticated_echo (x, role, plain_user_id);
 }
 
 static void run_plain_denied (side_t *x, int role)
@@ -662,6 +697,105 @@ static void run_plain_denied (side_t *x, int role)
      * connection is gone. */
     if (role == 1)
         monitor_wait (x->mon, ZMQ_EVENT_DISCONNECTED, 5000);
+    monitor_close (x->s, x->mon);
+}
+
+/* CURVE: role A is the client, role B the server. Both sides first check
+ * that their library derives the same public keys from the secrets. */
+static void set_key (void *s, int option, const char *z85)
+{
+    if (zmq_setsockopt (s, option, z85, 40) == -1)
+        die ("setsockopt CURVE key %d", option);
+}
+
+static void check_curve_public (const char *secret, const char *expected)
+{
+    char derived[41];
+    if (zmq_curve_public (derived, secret) == -1)
+        die ("zmq_curve_public");
+    if (strcmp (derived, expected) != 0)
+        die ("zmq_curve_public gives %s, expected %s", derived, expected);
+}
+
+/* `client_secret` NULL: a fresh keypair the ZAP handler doesn't know.
+ * `server_public`: what the client believes the server's key is. */
+static void setup_curve_common (side_t *x,
+                                int role,
+                                int zap,
+                                const char *client_secret,
+                                const char *server_public)
+{
+    check_curve_public (curve_server_secret, curve_server_public);
+    check_curve_public (curve_client_secret, curve_client_public);
+    if (role == 0) {
+        char pub[41], sec[41];
+        if (client_secret) {
+            check_curve_public (client_secret, curve_client_public);
+            memcpy (sec, client_secret, sizeof sec);
+            memcpy (pub, curve_client_public, sizeof pub);
+        } else if (zmq_curve_keypair (pub, sec) == -1)
+            die ("zmq_curve_keypair");
+        set_key (x->s, ZMQ_CURVE_SERVERKEY, server_public);
+        set_key (x->s, ZMQ_CURVE_PUBLICKEY, pub);
+        set_key (x->s, ZMQ_CURVE_SECRETKEY, sec);
+    } else {
+        set_int (x->s, ZMQ_CURVE_SERVER, 1);
+        set_key (x->s, ZMQ_CURVE_SECRETKEY, curve_server_secret);
+        if (zap) {
+            start_zap_handler (x);
+            if (zmq_setsockopt (x->s, ZMQ_ZAP_DOMAIN, "interop", 7) == -1)
+                die ("setsockopt ZMQ_ZAP_DOMAIN");
+        }
+    }
+}
+
+static void setup_curve (side_t *x, int role)
+{
+    setup_curve_common (x, role, 1, curve_client_secret, curve_server_public);
+}
+
+static void run_curve (side_t *x, int role)
+{
+    run_authenticated_echo (x, role, curve_user_id);
+}
+
+/* Like plain-denied: the handler doesn't know a fresh client key. */
+static void setup_curve_denied (side_t *x, int role)
+{
+    setup_curve_common (x, role, 1, NULL, curve_server_public);
+    x->mon = monitor_open (x->ctx, x->s,
+                           ZMQ_EVENT_HANDSHAKE_FAILED_AUTH
+                             | ZMQ_EVENT_DISCONNECTED);
+}
+
+/* Encrypted subscriptions, without ZAP: the server lets any key in
+ * ("Stonehouse"). Role A is the XPUB server, B the SUB client. */
+static void setup_curve_xpub_sub (side_t *x, int role)
+{
+    /* Roles swap: the publisher (A) is the CURVE server. */
+    setup_curve_common (x, 1 - role, 0, curve_client_secret,
+                        curve_server_public);
+    setup_sub (x, role);
+}
+
+/* The client has the wrong server key: the server can't open HELLO. */
+static void setup_curve_bad_server_key (side_t *x, int role)
+{
+    setup_curve_common (x, role, 0, curve_client_secret, curve_client_public);
+    x->mon = monitor_open (x->ctx, x->s, ZMQ_EVENT_HANDSHAKE_FAILED_PROTOCOL);
+}
+
+static void run_curve_bad_server_key (side_t *x, int role)
+{
+    if (role == 1) {
+        const uint32_t code =
+          monitor_wait (x->mon, ZMQ_EVENT_HANDSHAKE_FAILED_PROTOCOL, 5000);
+        if (code != ZMQ_PROTOCOL_ERROR_ZMTP_CRYPTOGRAPHIC)
+            die ("handshake failure 0x%x, expected CRYPTOGRAPHIC", code);
+    } else {
+        /* The server just drops the client, which keeps retrying. */
+        msleep (300);
+    }
     monitor_close (x->s, x->mon);
 }
 
@@ -728,6 +862,12 @@ static const scenario_t scenarios[] = {
   {"plain", {ZMQ_DEALER, ZMQ_ROUTER}, setup_plain, run_plain},
   {"plain-denied", {ZMQ_DEALER, ZMQ_ROUTER}, setup_plain_denied,
    run_plain_denied},
+  {"curve", {ZMQ_DEALER, ZMQ_ROUTER}, setup_curve, run_curve},
+  {"curve-denied", {ZMQ_DEALER, ZMQ_ROUTER}, setup_curve_denied,
+   run_plain_denied},
+  {"curve-xpub-sub", {ZMQ_XPUB, ZMQ_SUB}, setup_curve_xpub_sub, run_pubsub},
+  {"curve-bad-server-key", {ZMQ_DEALER, ZMQ_ROUTER},
+   setup_curve_bad_server_key, run_curve_bad_server_key},
 };
 #define NSCENARIOS (sizeof scenarios / sizeof scenarios[0])
 

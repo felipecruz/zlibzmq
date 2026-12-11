@@ -119,14 +119,22 @@ const conformance_tests_draft_only = [_][]const u8{
 /// engine they replay a corpus (see fuzz/corpus.c). The CURVE and WS
 /// fuzzers wait for Phase 5 and 6.
 const fuzz_tests = [_][]const u8{
+    "test_bind_curve_fuzzer",
     "test_bind_fuzzer",
     "test_bind_null_fuzzer",
     "test_bind_stream_fuzzer",
+    "test_connect_curve_fuzzer",
     "test_connect_fuzzer",
     "test_connect_null_fuzzer",
     "test_connect_stream_fuzzer",
     "test_socket_options_fuzzer",
     "test_z85_decode_fuzzer",
+};
+
+/// White-box tests that build their own CURVE commands with libsodium and
+/// libzmq internals (conformance/sodium_shim.cpp); run with -Dlibsodium.
+const conformance_tests_libsodium = [_][]const u8{
+    "test_security_curve",
 };
 
 /// Linux only: abstract-namespace IPC (upstream marks it XFAIL elsewhere).
@@ -155,6 +163,7 @@ pub fn build(b: *std.Build) void {
 
     const draft = b.option(bool, "draft", "Export draft APIs (ZMQ_BUILD_DRAFT_API)") orelse false;
     const libzmq_dir = b.option([]const u8, "libzmq", "Path to the reference libzmq checkout") orelse "../libzmq";
+    const libsodium = b.option(bool, "libsodium", "Also run upstream tests that need libsodium (test_security_curve)") orelse false;
     const tsan = b.option(bool, "tsan", "Build with ThreadSanitizer (library, unit tests and conformance tests)") orelse false;
     const single_test = b.option([]const u8, "ct", "Build and run a single upstream conformance test, e.g. -Dct=test_pair_inproc");
 
@@ -232,6 +241,7 @@ pub fn build(b: *std.Build) void {
     if (!draft) for (conformance_tests_stable_only) |name| conformance_step.dependOn(ct.run(name));
     if (draft) for (conformance_tests_draft_only) |name| conformance_step.dependOn(ct.run(name));
     if (target.result.os.tag == .linux) for (conformance_tests_linux_only) |name| conformance_step.dependOn(ct.run(name));
+    if (libsodium) for (conformance_tests_libsodium) |name| conformance_step.dependOn(ct.run(name));
     if (single_test) |name| {
         // A fresh chain, so `-Dct` runs only that test.
         var one = ct;
@@ -393,6 +403,11 @@ const Conformance = struct {
             .flags = &.{ "-std=c++11", "-Wno-deprecated-declarations", "-fno-sanitize=alignment" },
         });
         mod.addCSourceFile(.{ .file = upstream.path(b, b.fmt("tests/{s}.cpp", .{name})), .flags = cxx_flags });
+        if (isOneOf(name, &conformance_tests_libsodium)) {
+            mod.addCSourceFile(.{ .file = b.path("conformance/sodium_shim.cpp"), .flags = cxx_flags });
+            // Found through pkg-config (Homebrew's or the distro's libsodium).
+            mod.linkSystemLibrary("sodium", .{});
+        }
         mod.linkLibrary(self.lib);
 
         return b.addExecutable(.{ .name = name, .root_module = mod });

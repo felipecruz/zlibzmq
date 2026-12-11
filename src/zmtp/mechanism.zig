@@ -26,6 +26,9 @@ pub const NullMechanism = @import("null_mechanism.zig").NullMechanism;
 const plain = @import("plain_mechanism.zig");
 pub const PlainClient = plain.PlainClient;
 pub const PlainServer = plain.PlainServer;
+const curve = @import("curve_mechanism.zig");
+pub const CurveClient = curve.CurveClient;
+pub const CurveServer = curve.CurveServer;
 
 pub const Property = Metadata.Property;
 
@@ -52,6 +55,12 @@ pub const Config = struct {
     /// bytes each).
     plain_username: []const u8 = "",
     plain_password: []const u8 = "",
+    /// ZMQ_CURVE_PUBLICKEY / SECRETKEY / SERVERKEY (binary).
+    curve_public_key: [32]u8 = @splat(0),
+    curve_secret_key: [32]u8 = @splat(0),
+    curve_server_key: [32]u8 = @splat(0),
+    /// ZMTP 3.0 peer: CURVE encrypts subscriptions in the old 0/1 form.
+    downgrade_sub: bool = false,
     /// ZMQ_METADATA "X-..." application properties. Names must be at most
     /// 255 bytes. Like libzmq's std::map they are sent sorted by name, and
     /// for duplicate names the first one wins.
@@ -111,7 +120,7 @@ pub const Host = struct {
 
 /// Mechanism kinds: the engine picks one from the negotiated mechanism
 /// name and ZMQ_*_SERVER.
-pub const Kind = enum { null, plain_client, plain_server };
+pub const Kind = enum { null, plain_client, plain_server, curve_client, curve_server };
 
 /// The engine-facing mechanism. Each variant embeds a `Base` named `base`
 /// and implements the handshake methods dispatched below.
@@ -122,6 +131,8 @@ pub const Mechanism = struct {
         null: NullMechanism,
         plain_client: PlainClient,
         plain_server: PlainServer,
+        curve_client: CurveClient,
+        curve_server: CurveServer,
     };
 
     pub fn init(allocator: std.mem.Allocator, kind: Kind, config: Config, host: Host) err.Error!Mechanism {
@@ -129,6 +140,8 @@ pub const Mechanism = struct {
             .null => .{ .variant = .{ .null = try NullMechanism.init(allocator, config, host) } },
             .plain_client => .{ .variant = .{ .plain_client = try PlainClient.init(allocator, config, host) } },
             .plain_server => .{ .variant = .{ .plain_server = try PlainServer.init(allocator, config, host) } },
+            .curve_client => .{ .variant = .{ .curve_client = try CurveClient.init(allocator, config, host) } },
+            .curve_server => .{ .variant = .{ .curve_server = try CurveServer.init(allocator, config, host) } },
         };
     }
 
@@ -155,14 +168,16 @@ pub const Mechanism = struct {
         }
     }
 
-    /// Encrypts an outgoing message after the handshake (no-op for NULL).
+    /// Encrypts an outgoing message after the handshake (CURVE; a no-op
+    /// for NULL and PLAIN).
     pub fn encode(self: *Mechanism, m: *Msg) err.Error!void {
         switch (self.variant) {
             inline else => |*v| return v.encode(m),
         }
     }
 
-    /// Decrypts an incoming message after the handshake (no-op for NULL).
+    /// Decrypts an incoming message after the handshake (CURVE; a no-op
+    /// for NULL and PLAIN).
     pub fn decode(self: *Mechanism, m: *Msg) err.Error!void {
         switch (self.variant) {
             inline else => |*v| return v.decode(m),
@@ -623,5 +638,6 @@ test "build metadata precedence" {
 test {
     _ = NullMechanism;
     _ = plain;
+    _ = curve;
     _ = @import("zap_client.zig");
 }

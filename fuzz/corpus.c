@@ -444,6 +444,99 @@ static void make_shard_dirs (const char *root, size_t shard)
     make_dir (path);
 }
 
+/* CURVE streams. Valid boxes can't be built ahead of time (both sides
+ * make fresh short-term keys), so these reach the size, version and
+ * ordering checks and the decryption failures. `toward_server`: input for
+ * test_bind_curve_fuzzer (we play the client: HELLO, INITIATE); otherwise
+ * for test_connect_curve_fuzzer (we play the server: WELCOME, READY). */
+static void curve_command (input_t *in,
+                           const char *name,
+                           size_t size,
+                           const char *version)
+{
+    input_t body = {{0}, 0};
+    put_byte (&body, (unsigned char) strlen (name));
+    put_str (&body, name);
+    if (version)
+        put (&body, version, 2);
+    while (body.size < size)
+        put_byte (&body, (unsigned char) below (256));
+    frame3 (in, 0x04, body.data, size, 0);
+}
+
+static size_t seeds_curve (input_t *out, int toward_server)
+{
+    size_t n = 0;
+    input_t *in;
+    if (toward_server) {
+        /* HELLO is 200 bytes: version 1.0, padding, C', nonce, box. */
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 0);
+        curve_command (in, "HELLO", 200, "\1\0");
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 0);
+        curve_command (in, "HELLO", 200, "\2\0");
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 0);
+        curve_command (in, "HELLO", 120, "\1\0");
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 0);
+        curve_command (in, "HELLO", 255, "\1\0");
+        /* INITIATE before WELCOME, or after an unopenable HELLO. */
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 0);
+        curve_command (in, "INITIATE", 257, NULL);
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 0);
+        curve_command (in, "HELLO", 200, "\1\0");
+        curve_command (in, "INITIATE", 300, NULL);
+        curve_command (in, "MESSAGE", 40, NULL);
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 0);
+        curve_command (in, "MESSAGE", 33, NULL);
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 1); /* both claim to be the server */
+        curve_command (in, "HELLO", 200, "\1\0");
+    } else {
+        /* WELCOME is 168 bytes; READY at least 30. */
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 1);
+        curve_command (in, "WELCOME", 168, NULL);
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 1);
+        curve_command (in, "WELCOME", 100, NULL);
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 1);
+        curve_command (in, "WELCOME", 168, NULL);
+        curve_command (in, "READY", 70, NULL);
+        curve_command (in, "MESSAGE", 40, NULL);
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 1);
+        curve_command (in, "READY", 29, NULL);
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 1);
+        command (in, "ERROR", NULL);
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 1);
+        frame3 (in, 0x04, "\x05ERROR\x03" "400", 10, 0);
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 1);
+        frame3 (in, 0x04, "\x05ERROR\x7f" "400", 10, 0);
+        in = &out[n++];
+        greeting3 (in, 1, "CURVE", 1);
+        curve_command (in, "HELLO", 200, "\1\0");
+    }
+    /* Mechanism mismatch and a ZMTP 3.0 peer. */
+    in = &out[n++];
+    greeting3 (in, 1, "NULL", !toward_server);
+    ready (in, "DEALER", NULL);
+    in = &out[n++];
+    greeting3 (in, 0, "CURVE", !toward_server);
+    curve_command (in, toward_server ? "HELLO" : "WELCOME",
+                   toward_server ? 200 : 168, toward_server ? "\1\0" : NULL);
+    return n;
+}
+
 /* Writes cases * scale inputs for target, shard_size * scale per shard, so
  * every target has the same number of shards. Fast targets get a larger
  * scale. */
@@ -510,6 +603,12 @@ int main (int argc, char *argv[])
     memset (seeds, 0, sizeof seeds);
     n = seeds_null (seeds, "PUB", 1);
     write_corpus (root, "test_connect_null_fuzzer", seeds, n, cases, shard_size, 1, 1);
+    memset (seeds, 0, sizeof seeds);
+    n = seeds_curve (seeds, 1);
+    write_corpus (root, "test_bind_curve_fuzzer", seeds, n, cases, shard_size, 1, 1);
+    memset (seeds, 0, sizeof seeds);
+    n = seeds_curve (seeds, 0);
+    write_corpus (root, "test_connect_curve_fuzzer", seeds, n, cases, shard_size, 1, 1);
     memset (seeds, 0, sizeof seeds);
     n = seeds_stream (seeds);
     write_corpus (root, "test_bind_stream_fuzzer", seeds, n, cases, shard_size, 1, 0);

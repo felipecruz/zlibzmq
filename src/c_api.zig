@@ -641,13 +641,27 @@ pub fn zmq_z85_decode(dest: [*c]u8, string: [*c]const u8) callconv(.c) [*c]u8 {
     return dest;
 }
 
+/// Z85 keypair (two 41-byte buffers: 40 characters and a NUL).
 pub fn zmq_curve_keypair(public_key: [*c]u8, secret_key: [*c]u8) callconv(.c) c_int {
-    _ = .{ public_key, secret_key };
-    return notImplemented(c_int);
+    var kp = zmq.curve.keypair();
+    defer std.crypto.secureZero(u8, &kp.secret);
+    writeZ85Key(public_key, &kp.public);
+    writeZ85Key(secret_key, &kp.secret);
+    return 0;
 }
+/// The Z85 public key of a Z85 secret key.
 pub fn zmq_curve_public(public_key: [*c]u8, secret_key: [*c]const u8) callconv(.c) c_int {
-    _ = .{ public_key, secret_key };
-    return notImplemented(c_int);
+    const text = std.mem.span(secret_key);
+    var secret: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &secret);
+    if (text.len != 40) return fail(c_int, error.Inval);
+    _ = zmq.z85.decode(&secret, text) catch |e| return fail(c_int, e);
+    writeZ85Key(public_key, &zmq.curve.publicKey(secret));
+    return 0;
+}
+fn writeZ85Key(dest: [*c]u8, key: *const [32]u8) void {
+    _ = zmq.z85.encode(dest[0..40], key) catch unreachable;
+    dest[40] = 0;
 }
 
 // ---------------------------------------------------------------------------

@@ -32,12 +32,13 @@ with modern tooling.
 
 ## Status
 
-Phases 0–4 of 8 are done and Phase 5 (security) is under way. The inproc, TCP and IPC transports
-work, speaking ZMTP 1.0 to 3.1 with the NULL and PLAIN security mechanisms (and ZAP), with the PAIR, DEALER, ROUTER, REQ, REP, PUSH,
+Phases 0–5 of 8 are done. The inproc, TCP and IPC transports work, speaking ZMTP 1.0 to 3.1 with the
+NULL, PLAIN and CURVE security mechanisms (and ZAP), with the PAIR, DEALER, ROUTER, REQ, REP, PUSH,
 PULL, PUB, SUB, XPUB, XSUB and STREAM socket types, plus `zmq_poll`, `zmq_poller`, `zmq_timers`,
-`zmq_proxy` and the socket monitor. 90 of libzmq's own tests pass against it, and every
-socket pair interoperates over TCP and IPC with the reference C libzmq in both directions. CURVE
-security and the draft socket types are not implemented yet. See [PLAN.md](PLAN.md#9-status)
+`zmq_proxy` and the socket monitor. 91 of libzmq's own tests pass against it, and every
+socket pair and security mechanism interoperates over TCP and IPC with the reference C libzmq in both
+directions. CURVE uses Zig's standard library crypto, so there is no libsodium dependency. The draft
+socket types are not implemented yet. See [PLAN.md](PLAN.md#9-status)
 for details and the list of conformance tests that pass.
 
 ### Compatibility
@@ -57,7 +58,7 @@ for details and the list of conformance tests that pass.
 |---|---|
 | Transports | ✅ `inproc`, `tcp` (IPv4/IPv6), `ipc` · ❌ `pgm`, `epgm`, `tipc`, `vmci`, `udp`, `ws` |
 | ZMTP | ✅ 1.0, 2.0, 3.0, 3.1 |
-| Security | ✅ NULL, PLAIN + ZAP · ❌ CURVE (Phase 5) |
+| Security | ✅ NULL, PLAIN, CURVE + ZAP · ❌ GSSAPI (out of scope) |
 | Socket types | ✅ PAIR, REQ, REP, DEALER, ROUTER, PUB, SUB, XPUB, XSUB, PUSH, PULL, STREAM · ❌ draft types (Phase 6) |
 | Zig | 0.17.0 |
 
@@ -73,6 +74,7 @@ zig build                       # zig-out/lib/libzmq.{a,dylib,so}, zig-out/inclu
 zig build -Ddraft=true          # also export the draft API
 zig build test                  # Zig unit tests
 zig build conformance           # upstream libzmq tests expected to pass
+                                #   (-Dlibsodium=true adds test_security_curve, which needs libsodium)
 zig build ct -Dct=test_hwm      # build and run any single upstream test
 zig build lint                  # formatting (fix with: zig fmt src build.zig)
 zig build test -Dtsan=true      # any step above can run under ThreadSanitizer

@@ -169,6 +169,7 @@ pub const StreamEngine = struct {
         if (self.encoder) |*e| e.deinit();
         if (self.decoder) |*d| d.deinit();
         if (self.mechanism) |*m| m.deinit();
+        self.options.wipeSecrets();
         self.allocator.free(self.endpoint.local);
         self.allocator.free(self.endpoint.remote);
         self.allocator.free(self.peer_address);

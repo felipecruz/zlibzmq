@@ -118,6 +118,12 @@ pub const Options = struct {
         return self.plain_password[0..self.plain_password_size];
     }
 
+    /// Zeroes the CURVE secret key and PLAIN password of a discarded copy.
+    pub fn wipeSecrets(self: *Options) void {
+        std.crypto.secureZero(u8, &self.curve_secret_key);
+        std.crypto.secureZero(u8, &self.plain_password);
+    }
+
     pub fn boundDevice(self: *const Options) []const u8 {
         return self.bound_device[0..self.bound_device_size];
     }

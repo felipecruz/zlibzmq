@@ -290,6 +290,8 @@ pub const Base = struct {
     }
 
     pub fn deinit(self: *Base) void {
+        std.crypto.secureZero(u8, &self.config.curve_secret_key);
+        std.crypto.secureZero(u8, @constCast(self.config.plain_password));
         self.arena.deinit();
     }
 

@@ -216,7 +216,11 @@ encoder sets the long-frame flag from the size actually written (libzmq mislabel
 `ZMQ_TCP_ACCEPT_FILTER` keeps at most 16 filters (options are copied by value); a short PING is ignored
 (libzmq reads past its end). PLAIN's ERROR command is sent as libzmq sends it, "^RROR" + reason:
 libzmq writes the name as the C literal "\x05ERROR", whose hex escape eats the "E" (0x5E), and its PLAIN
-client only accepts that form; our client also accepts the RFC's "\x05ERROR".
+client only accepts that form; our client also accepts the RFC's "\x05ERROR". Stricter than libzmq,
+from the post-Phase 5 security review: the CURVE client rejects WELCOME and READY out of order
+(libzmq accepts READY before WELCOME, decrypting it with a key it never set), and a connecting
+session drops its ZAP pipe when it reconnects, so a late ZAP reply for the old connection can't reach
+the new one (libzmq asserts or takes it as the new connection's reply).
 
 Next up: Phase 6 (draft socket types, the draft options left from Phase 4, then the extra transports:
 WS, SOCKS5, vsock); SOCKS5 also unblocks czmq's `zsock` selftest.

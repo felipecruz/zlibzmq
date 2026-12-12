@@ -988,7 +988,7 @@ test "steerable proxy forwards, captures, reports statistics and terminates" {
 
 test "proxy argument errors" {
     try expectErrno(c.EFAULT, zmq_proxy(null, null, null));
-    var not_a_socket: u64 = 0;
+    var not_a_socket: [@sizeOf(zmq.SocketBase)]u8 align(@alignOf(zmq.SocketBase)) = @splat(0);
     try expectErrno(c.ENOTSOCK, zmq_proxy(&not_a_socket, &not_a_socket, null));
 }
 
@@ -1103,4 +1103,112 @@ test "stream: raw bytes with connect/disconnect notifications" {
     _ = zmq_close(client);
     try std.testing.expect(zmq_recv(server, &sid2, sid2.len, 0) > 0);
     try expectRecv(server, "");
+}
+
+fn recvFrame(s: ?*anyopaque, buf: []u8) ![]u8 {
+    const n = zmq_recv(s, buf.ptr, buf.len, 0);
+    try std.testing.expect(n >= 0);
+    return buf[0..@min(@as(usize, @intCast(n)), buf.len)];
+}
+
+/// Reads ZMQ_STREAM frames until a connection with a routing id other than
+/// `old` opens; returns its routing id.
+fn awaitStreamConnection(stream: ?*anyopaque, old: []const u8, id_buf: []u8) ![]u8 {
+    while (true) {
+        const id = try recvFrame(stream, id_buf);
+        var data_buf: [256]u8 = undefined;
+        const data = try recvFrame(stream, &data_buf);
+        if (data.len == 0 and !std.mem.eql(u8, id, old)) return id;
+    }
+}
+
+/// Sends a raw ZMTP 3.0 PLAIN greeting and HELLO on a ZMQ_STREAM connection.
+fn sendPlainHello(stream: ?*anyopaque, id: []const u8) !void {
+    const greeting = "\xff" ++ @as([8]u8, @splat(0)) ++ "\x7f\x03\x00" ++ "PLAIN" ++ @as([15 + 32]u8, @splat(0));
+    const hello = "\x05HELLO\x05admin\x06secret";
+    const bytes = greeting ++ [_]u8{ 0x04, hello.len } ++ hello;
+    try std.testing.expectEqual(@as(c_int, @intCast(id.len)), zmq_send(stream, id.ptr, id.len, c.ZMQ_SNDMORE));
+    try std.testing.expectEqual(@as(c_int, bytes.len), zmq_send(stream, bytes, bytes.len, 0));
+}
+
+/// Reads a ZAP request on a ROUTER handler; returns the handler-side
+/// routing id of the requesting connection.
+fn recvZapRequest(handler: ?*anyopaque, id_buf: []u8) ![]u8 {
+    const id = try recvFrame(handler, id_buf);
+    var more: c_int = 1;
+    while (more != 0) {
+        var buf: [256]u8 = undefined;
+        _ = try recvFrame(handler, &buf);
+        var size: usize = @sizeOf(c_int);
+        try std.testing.expectEqual(0, zmq_getsockopt(handler, c.ZMQ_RCVMORE, &more, &size));
+    }
+    return id;
+}
+
+fn sendZapReply(handler: ?*anyopaque, id: []const u8, status: []const u8) !void {
+    try std.testing.expectEqual(@as(c_int, @intCast(id.len)), zmq_send(handler, id.ptr, id.len, c.ZMQ_SNDMORE));
+    // Delimiter, version, request id, status code and text, user id, metadata.
+    const frames = [_][]const u8{ "", "1.0", "1", status, "", "", "" };
+    for (frames, 0..) |frame, i|
+        try std.testing.expect(zmq_send(handler, frame.ptr, frame.len, if (i + 1 < frames.len) c.ZMQ_SNDMORE else 0) >= 0);
+}
+
+test "a ZAP reply for a dropped connection does not reach the reconnection" {
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const handler = zmq_socket(ctx, c.ZMQ_ROUTER).?;
+    const peer = zmq_socket(ctx, c.ZMQ_STREAM).?;
+    const server = zmq_socket(ctx, c.ZMQ_DEALER).?;
+    defer for ([_]?*anyopaque{ server, peer, handler }) |s| {
+        _ = zmq_close(s);
+    };
+    const zero: c_int = 0;
+    const one: c_int = 1;
+    const timeout: c_int = 5000;
+    for ([_]?*anyopaque{ server, peer, handler }) |s| {
+        _ = zmq_setsockopt(s, c.ZMQ_LINGER, &zero, @sizeOf(c_int));
+        _ = zmq_setsockopt(s, c.ZMQ_RCVTIMEO, &timeout, @sizeOf(c_int));
+    }
+    try std.testing.expectEqual(0, zmq_bind(handler, "inproc://zeromq.zap.01"));
+    try std.testing.expectEqual(0, zmq_bind(peer, "tcp://127.0.0.1:*"));
+    var ep_buf: [256]u8 = undefined;
+    const endpoint = try lastEndpoint(peer, &ep_buf);
+
+    // The PLAIN server is the connecting side, so it reconnects.
+    try std.testing.expectEqual(0, zmq_setsockopt(server, c.ZMQ_PLAIN_SERVER, &one, @sizeOf(c_int)));
+    try std.testing.expectEqual(0, zmq_connect(server, endpoint.ptr));
+
+    var id1_buf: [256]u8 = undefined;
+    const id1 = try awaitStreamConnection(peer, "", &id1_buf);
+    try sendPlainHello(peer, id1);
+    var zap1_buf: [256]u8 = undefined;
+    const zap1 = try recvZapRequest(handler, &zap1_buf);
+
+    // Drop the connection while its ZAP request is pending, and wait for the
+    // reconnection; its greeting is held back, so it has no mechanism yet.
+    try std.testing.expectEqual(@as(c_int, @intCast(id1.len)), zmq_send(peer, id1.ptr, id1.len, c.ZMQ_SNDMORE));
+    try std.testing.expectEqual(0, zmq_send(peer, "", 0, 0));
+    var id2_buf: [256]u8 = undefined;
+    const id2 = try awaitStreamConnection(peer, id1, &id2_buf);
+
+    // The stale approval must go nowhere, and the new handshake must make
+    // its own request: denying that one yields ERROR, not READY.
+    try sendZapReply(handler, zap1, "200");
+    settle();
+    try sendPlainHello(peer, id2);
+    var zap2_buf: [256]u8 = undefined;
+    const zap2 = try recvZapRequest(handler, &zap2_buf);
+    try std.testing.expect(!std.mem.eql(u8, zap1, zap2));
+    try sendZapReply(handler, zap2, "400");
+
+    // The server's greeting, then a command frame.
+    var reply: [512]u8 = undefined;
+    var got: usize = 0;
+    const err_cmd = "^RROR\x03400"; // libzmq's spelling (see plain_mechanism.zig)
+    while (got < 64 + 2 + err_cmd.len) {
+        var id_buf: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(id2, try recvFrame(peer, &id_buf));
+        got += (try recvFrame(peer, reply[got..])).len;
+    }
+    try std.testing.expectEqualStrings(err_cmd, reply[66..][0..err_cmd.len]);
 }

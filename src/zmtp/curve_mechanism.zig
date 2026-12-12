@@ -120,7 +120,7 @@ pub const Encoding = struct {
     /// Last nonce the peer used; each MESSAGE must go above it.
     peer_nonce: u64 = 1,
     /// crypto_box_beforenm of the short-term keys.
-    precom: Key = undefined,
+    precom: Key = @splat(0),
     /// ZMTP 3.0 peer: subscriptions travel as 0/1-prefixed data frames.
     downgrade_sub: bool,
 
@@ -152,7 +152,10 @@ pub const Encoding = struct {
         const body = m.slice();
         const mlen = flags_len + sub_cancel.len + body.len;
         const plaintext = allocator.alloc(u8, mlen) catch return error.NoMem;
-        defer allocator.free(plaintext);
+        defer {
+            std.crypto.secureZero(u8, plaintext);
+            allocator.free(plaintext);
+        }
         plaintext[0] = m.flags & flag_mask;
         if (sub_cancel.len > 1) plaintext[0] |= Flags.command;
         @memcpy(plaintext[flags_len..][0..sub_cancel.len], sub_cancel);
@@ -181,7 +184,10 @@ pub const Encoding = struct {
 
         const box = data[header_len..];
         const plaintext = base.allocator.alloc(u8, box.len - tag_size) catch return error.NoMem;
-        defer base.allocator.free(plaintext);
+        defer {
+            std.crypto.secureZero(u8, plaintext);
+            base.allocator.free(plaintext);
+        }
         secretOpen(plaintext, box, shortNonce(self.decode_nonce_prefix, n), self.precom) catch
             return base.protocolError(c.ZMQ_PROTOCOL_ERROR_ZMTP_CRYPTOGRAPHIC);
 
@@ -211,7 +217,8 @@ pub const CurveClient = struct {
     const State = enum { send_hello, expect_welcome, send_initiate, expect_ready, error_received, connected };
 
     pub fn init(allocator: std.mem.Allocator, config: Config, host: Host) err.Error!CurveClient {
-        const short_term = keypair();
+        var short_term = keypair();
+        defer std.crypto.secureZero(u8, &short_term.secret);
         return .{
             .base = try .init(allocator, config, host),
             .encoding = .{
@@ -286,9 +293,11 @@ pub const CurveClient = struct {
         @memcpy(hello[120..200], &box);
     }
 
-    /// WELCOME: long nonce + Box[S' + cookie](S->C'). libzmq does not check
-    /// the state here.
+    /// WELCOME: long nonce + Box[S' + cookie](S->C'). libzmq checks neither
+    /// WELCOME's nor READY's state.
     fn processWelcome(self: *CurveClient, data: []const u8) err.Error!void {
+        if (self.state != .expect_welcome)
+            return self.base.protocolError(c.ZMQ_PROTOCOL_ERROR_ZMTP_UNEXPECTED_COMMAND);
         if (data.len != welcome_size) return self.cryptoError();
         var plaintext: [128]u8 = undefined;
         defer std.crypto.secureZero(u8, &plaintext);
@@ -336,8 +345,12 @@ pub const CurveClient = struct {
         std.mem.writeInt(u64, initiate[105..113], n, .big);
     }
 
-    /// READY: short nonce + Box[metadata](S'->C').
+    /// READY: short nonce + Box[metadata](S'->C'). Only after INITIATE:
+    /// before WELCOME the precomputed key is not set, so a READY sealed with
+    /// that unset key would complete the handshake unauthenticated.
     fn processReady(self: *CurveClient, data: []const u8) err.Error!void {
+        if (self.state != .expect_ready)
+            return self.base.protocolError(c.ZMQ_PROTOCOL_ERROR_ZMTP_UNEXPECTED_COMMAND);
         if (data.len < 30)
             return self.base.protocolError(c.ZMQ_PROTOCOL_ERROR_ZMTP_MALFORMED_COMMAND_READY);
         const n = std.mem.readInt(u64, data[6..14], .big);
@@ -399,7 +412,8 @@ pub const CurveServer = struct {
     cookie_key: Key = undefined,
 
     pub fn init(allocator: std.mem.Allocator, config: Config, host: Host) err.Error!CurveServer {
-        const short_term = keypair();
+        var short_term = keypair();
+        defer std.crypto.secureZero(u8, &short_term.secret);
         return .{
             .base = try .init(allocator, config, host),
             .encoding = .{
@@ -833,7 +847,7 @@ test "malformed commands" {
     const client_cases = [_]struct { bytes: []const u8, event: c_int }{
         .{ .bytes = "\x07WELCOME" ++ &zeroBytes(10), .event = c.ZMQ_PROTOCOL_ERROR_ZMTP_CRYPTOGRAPHIC },
         .{ .bytes = "\x07WELCOME" ++ &zeroBytes(160), .event = c.ZMQ_PROTOCOL_ERROR_ZMTP_CRYPTOGRAPHIC },
-        .{ .bytes = "\x05READY", .event = c.ZMQ_PROTOCOL_ERROR_ZMTP_MALFORMED_COMMAND_READY },
+        .{ .bytes = "\x05READY", .event = c.ZMQ_PROTOCOL_ERROR_ZMTP_UNEXPECTED_COMMAND },
         .{ .bytes = "\x05ERROR", .event = c.ZMQ_PROTOCOL_ERROR_ZMTP_MALFORMED_COMMAND_ERROR },
         .{ .bytes = "\x05HELLO", .event = c.ZMQ_PROTOCOL_ERROR_ZMTP_UNEXPECTED_COMMAND },
     };
@@ -850,4 +864,41 @@ test "malformed commands" {
         try testing.expectError(error.Proto, p.client.processHandshakeCommand(&m));
         try testing.expectEqualSlices(c_int, &.{case.event}, p.client_host.protocol_events.items);
     }
+}
+
+test "client accepts WELCOME and READY only in order" {
+    // A READY sealed with the precomputed key's initial value, before
+    // WELCOME has set it: without the state check it completed the
+    // handshake without the server's keys.
+    var forged: [14 + tag_size]u8 = undefined;
+    @memcpy(forged[0..6], ready_prefix);
+    std.mem.writeInt(u64, forged[6..14], 1, .big);
+    SecretBox.seal(forged[14..], "", shortNonce("CurveZMQREADY---", 1), @splat(0));
+
+    var p: Pair = undefined;
+    try p.init(testKeys(1).public, false);
+    defer p.deinit();
+    try deliver(&p.client, &p.server); // HELLO
+    var m: Msg = undefined;
+    try m.initBuffer(&forged);
+    defer m.close() catch unreachable;
+    try testing.expectError(error.Proto, p.client.processHandshakeCommand(&m));
+    try testing.expectEqualSlices(c_int, &.{c.ZMQ_PROTOCOL_ERROR_ZMTP_UNEXPECTED_COMMAND}, p.client_host.protocol_events.items);
+    try testing.expect(p.client.status() != Status.ready);
+
+    // A replayed WELCOME once INITIATE is out.
+    var q: Pair = undefined;
+    try q.init(testKeys(1).public, false);
+    defer q.deinit();
+    try deliver(&q.client, &q.server); // HELLO
+    var welcome: Msg = undefined;
+    try q.server.nextHandshakeCommand(&welcome);
+    defer welcome.close() catch unreachable;
+    var copy: Msg = undefined;
+    try copy.initBuffer(welcome.slice());
+    defer copy.close() catch unreachable;
+    try q.client.processHandshakeCommand(&welcome);
+    try deliver(&q.client, &q.server); // INITIATE
+    try testing.expectError(error.Proto, q.client.processHandshakeCommand(&copy));
+    try testing.expectEqualSlices(c_int, &.{c.ZMQ_PROTOCOL_ERROR_ZMTP_UNEXPECTED_COMMAND}, q.client_host.protocol_events.items);
 }

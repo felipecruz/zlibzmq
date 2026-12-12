@@ -18,7 +18,6 @@ const Command = @import("command.zig").Command;
 const IoThread = @import("io_thread.zig").IoThread;
 const Reaper = @import("reaper.zig").Reaper;
 const SocketBase = @import("../sock/socket_base.zig").SocketBase;
-const SocketMailbox = @import("../sock/socket_base.zig").SocketMailbox;
 const Options = @import("../sock/options.zig").Options;
 const pipe_ = @import("../pipe/pipe.zig");
 const Pipe = pipe_.Pipe;
@@ -42,7 +41,7 @@ const tag_bad: u32 = 0xdeadbeef;
 /// Where commands for a thread id go.
 const Slot = union(enum) {
     mailbox: *Mailbox(Command),
-    socket: *SocketMailbox,
+    socket: *SocketBase,
 };
 
 pub const Ctx = struct {
@@ -309,7 +308,7 @@ pub const Ctx = struct {
 
         const s = try SocketBase.create(self, socket_type, slot);
         self.sockets.append(self.allocator, s) catch return error.NoMem;
-        self.slots[slot] = .{ .socket = &s.mailbox };
+        self.slots[slot] = .{ .socket = s };
         return s;
     }
 
@@ -342,7 +341,8 @@ pub const Ctx = struct {
 
     pub fn sendCommand(self: *Ctx, tid: u32, cmd: Command) void {
         const result = switch (self.slots[tid].?) {
-            inline else => |m| m.send(cmd),
+            .mailbox => |m| m.send(cmd),
+            .socket => |s| s.sendCommand(cmd),
         };
         result catch @panic("out of memory");
     }

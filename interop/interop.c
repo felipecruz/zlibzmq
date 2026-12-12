@@ -42,8 +42,9 @@
 #error "build with -DINTEROP_IMPL=\"<implementation name>\""
 #endif
 
-/* Draft socket types; a stable zmq.h leaves them out, but libzmq 4.3 creates
- * them in every build. */
+/* Draft socket types; a stable zmq.h leaves them out. libzmq 4.3 creates
+ * them in every build, but only a draft build accepts them in the ZMTP
+ * handshake, so their scenarios need draft builds on both sides. */
 #ifndef ZMQ_SERVER
 #define ZMQ_SERVER 12
 #define ZMQ_CLIENT 13
@@ -53,8 +54,9 @@
 #define ZMQ_CHANNEL 20
 #endif
 
-/* Draft functions, looked up at run time: a stable libzmq build may not
- * export them, and the scenarios that need them are then skipped. */
+/* Draft functions, looked up at run time: a stable libzmq build does not
+ * export them. Their presence also tells a draft build, which the draft
+ * socket type scenarios need (they are skipped otherwise). */
 typedef int (*msg_set_routing_id_fn) (zmq_msg_t *, uint32_t);
 typedef uint32_t (*msg_routing_id_fn) (zmq_msg_t *);
 typedef uint32_t (*connect_peer_fn) (void *, const char *);
@@ -300,7 +302,7 @@ typedef struct
     int type[2]; /* socket types of roles A and B */
     void (*setup) (side_t *, int role);
     void (*run) (side_t *, int role);
-    int needs_draft_functions;
+    int needs_draft_build;
 } scenario_t;
 
 /* Request/reply style exchange: role A sends sizes[i] with seed i, B echoes
@@ -964,8 +966,8 @@ static const scenario_t scenarios[] = {
   {"curve-bad-server-key", {ZMQ_DEALER, ZMQ_ROUTER},
    setup_curve_bad_server_key, run_curve_bad_server_key},
   {"client-server", {ZMQ_CLIENT, ZMQ_SERVER}, NULL, run_client_server, 1},
-  {"scatter-gather", {ZMQ_SCATTER, ZMQ_GATHER}, NULL, run_push_pull},
-  {"channel", {ZMQ_CHANNEL, ZMQ_CHANNEL}, NULL, run_req_rep},
+  {"scatter-gather", {ZMQ_SCATTER, ZMQ_GATHER}, NULL, run_push_pull, 1},
+  {"channel", {ZMQ_CHANNEL, ZMQ_CHANNEL}, NULL, run_req_rep, 1},
   {"peer", {ZMQ_PEER, ZMQ_PEER}, NULL, run_peer, 1},
 };
 #define NSCENARIOS (sizeof scenarios / sizeof scenarios[0])
@@ -1214,8 +1216,8 @@ static int drive (const char *self, const char *peer, const char *filter)
     *strchr (them, ' ') = 0;
     const int draft_ok = run_has_draft_functions (self) && run_has_draft_functions (peer);
     if (!draft_ok)
-        printf ("%s lacks zmq_msg_routing_id & co., skipping the scenarios that "
-                "need them\n", run_has_draft_functions (self) ? peer_name : local_name);
+        printf ("%s is not a draft build, skipping the draft socket types\n",
+                run_has_draft_functions (self) ? peer_name : local_name);
 
     transport_t transports[3] = {{"tcp", "tcp://127.0.0.1:*"},
                                  {"ipc", "ipc://*"},
@@ -1230,7 +1232,7 @@ static int drive (const char *self, const char *peer, const char *filter)
             const scenario_t *sc = &scenarios[i];
             if (filter && !strstr (sc->name, filter))
                 continue;
-            if (sc->needs_draft_functions && !draft_ok)
+            if (sc->needs_draft_build && !draft_ok)
                 continue;
             for (int local_role = 0; local_role < 2; local_role++)
                 for (int local_binds = 1; local_binds >= 0; local_binds--) {

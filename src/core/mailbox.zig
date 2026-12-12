@@ -85,34 +85,42 @@ pub fn SafeMailbox(comptime T: type) type {
         const Self = @This();
 
         cpipe: YPipe(T, command_pipe_granularity),
-        /// Shared with the owning socket; guards the pipe and `cond_var`.
-        sync: *sync.Mutex,
+        /// The owning socket's lock, held by the reader; released while it
+        /// waits for a command.
+        socket_sync: *sync.Mutex,
+        /// Guards the pipe, `cond_var` and `signalers`. Innermost: nothing
+        /// else is locked while it is held, so a sender holding its own
+        /// socket's lock never needs ours (libzmq takes the receiving
+        /// socket's lock here, which can deadlock two sockets commanding
+        /// each other).
+        mutex: sync.Mutex = .{},
         cond_var: sync.Condition = .{},
         /// Signalers of external pollers waiting on this socket.
         signalers: std.ArrayList(*Signaler) = .empty,
         allocator: std.mem.Allocator,
 
-        pub fn init(self: *Self, allocator: std.mem.Allocator, mutex: *sync.Mutex) err.Error!void {
-            self.* = .{ .cpipe = undefined, .sync = mutex, .allocator = allocator };
+        pub fn init(self: *Self, allocator: std.mem.Allocator, socket_sync: *sync.Mutex) err.Error!void {
+            self.* = .{ .cpipe = undefined, .socket_sync = socket_sync, .allocator = allocator };
             try self.cpipe.init(allocator);
             std.debug.assert(!self.cpipe.checkRead());
         }
 
         pub fn deinit(self: *Self) void {
-            self.sync.lock();
-            self.sync.unlock();
             self.cpipe.deinit();
             self.cond_var.deinit();
+            self.mutex.deinit();
             self.signalers.deinit(self.allocator);
         }
 
-        /// Caller must hold `sync`.
         pub fn addSignaler(self: *Self, signaler: *Signaler) error{NoMem}!void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
             self.signalers.append(self.allocator, signaler) catch return error.NoMem;
         }
 
-        /// Caller must hold `sync`.
         pub fn removeSignaler(self: *Self, signaler: *Signaler) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
             for (self.signalers.items, 0..) |s, i| {
                 if (s == signaler) {
                     _ = self.signalers.swapRemove(i);
@@ -122,12 +130,14 @@ pub fn SafeMailbox(comptime T: type) type {
         }
 
         pub fn clearSignalers(self: *Self) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
             self.signalers.clearRetainingCapacity();
         }
 
         pub fn send(self: *Self, cmd: T) err.Error!void {
-            self.sync.lock();
-            defer self.sync.unlock();
+            self.mutex.lock();
+            defer self.mutex.unlock();
             try self.cpipe.write(cmd, false);
             const reader_awake = self.cpipe.flush();
             if (!reader_awake) {
@@ -136,16 +146,32 @@ pub fn SafeMailbox(comptime T: type) type {
             }
         }
 
-        /// Caller must hold `sync`; it is released while waiting.
+        /// Caller must hold `socket_sync` (once); it is released while
+        /// waiting, so other threads can use the socket meanwhile.
         pub fn recv(self: *Self, timeout_ms: c_int) err.Error!T {
-            if (self.cpipe.read()) |cmd| return cmd;
+            self.mutex.lock();
+            if (self.cpipe.read()) |cmd| {
+                self.mutex.unlock();
+                return cmd;
+            }
             if (timeout_ms == 0) {
                 // Let other threads (e.g. a sender) make progress.
-                self.sync.unlock();
-                self.sync.lock();
-            } else if (!self.cond_var.timedWait(self.sync, timeout_ms)) {
-                return error.Again;
+                self.mutex.unlock();
+                self.socket_sync.unlock();
+                self.socket_sync.lock();
+                self.mutex.lock();
+            } else {
+                // Release the socket while waiting; the empty read above
+                // and the wait are atomic with respect to senders.
+                self.socket_sync.unlock();
+                const woken = self.cond_var.timedWait(&self.mutex, timeout_ms);
+                self.mutex.unlock();
+                // Never take the socket lock while holding ours.
+                self.socket_sync.lock();
+                if (!woken) return error.Again;
+                self.mutex.lock();
             }
+            defer self.mutex.unlock();
             return self.cpipe.read() orelse error.Again;
         }
     };

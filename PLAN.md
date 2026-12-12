@@ -197,7 +197,9 @@ Phases 4–5 are where most of the schedule risk lives.
 | 5 Security | ✅ done (2026-12-11) | PLAIN: `ZMQ_PLAIN_SERVER`/`USERNAME`/`PASSWORD`, client and server (`src/zmtp/plain_mechanism.zig`) on a shared `CommonHandshake` (libzmq's zap_client_common_handshake_t). CURVE: `ZMQ_CURVE_SERVER`/`PUBLICKEY`/`SECRETKEY`/`SERVERKEY` (binary or Z85), `zmq_curve_keypair`/`zmq_curve_public`, client and server with cookie, vouch and nonce checks, MESSAGE encryption incl. subscriptions in the 3.1 and 3.0 forms, ZAP with the client key and the Stonehouse fallback (`src/zmtp/curve_mechanism.zig`), on Zig's std.crypto (X25519, XSalsa20-Poly1305), no libsodium; `zmq_has("curve")`. Milestone: `test_security_plain`, `test_security_zap` (all 30 cases), `test_security_curve` (15, white-box with libsodium: `-Dlibsodium=true`), `test_sodium` pass, also under TSan. `interop/` gained `plain`, `plain-denied`, `curve` (1 MB echo, ZAP User-Id), `curve-denied`, `curve-xpub-sub` (encrypted subscriptions, no ZAP) and `curve-bad-server-key`, and each side checks `zmq_curve_public` reproduces the other library's keys: 240/240 against libzmq 4.3.5 (a deliberately broken nonce prefix fails 12). `test_bind_curve_fuzzer` and `test_connect_curve_fuzzer` run clean at 32 and 400 cases. pyzmq: 336 pass, its security tests included; czmq: 29/30. |
 
 Conformance: 91 upstream tests pass in both modes (90 without `-Dlibsodium`) (`build.zig` has the lists), run one at a time because
-many bind fixed ports; all also pass under `-Dtsan=true` (except `test_fork`, which TSan can't run).
+many bind fixed ports; all also pass under `-Dtsan=true` (except `test_fork`, which TSan can't run, and
+`test_hwm_pubsub`, whose blocking case depends on the sender outrunning the receiver, which TSan's
+slowdown makes unreliable; both are skipped there).
 Stable only: `test_ctx_destroy`, `test_heartbeats`, `test_use_fd` (their draft subtests use CLIENT/SERVER/
 GATHER/SCATTER) and `test_monitor` (its draft subtest needs pipe stats).
 Linux only: `test_abstract_ipc`.

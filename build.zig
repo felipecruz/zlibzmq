@@ -148,19 +148,19 @@ const conformance_tests_no_tsan = [_][]const u8{
     "test_fork",
 };
 
-/// Skipped under -Dtsan=true on macOS: test_blocking in test_hwm_pubsub needs
-/// the sender to get SNDHWM (2000) messages ahead of the reads it has been
-/// told about, which arrive once per 1 ms command-throttle window. A Debug
-/// TSan build on Apple silicon sends ~500 messages per window, so it never
-/// blocks. It passes without TSan and under TSan on Linux.
-const conformance_tests_no_tsan_macos = [_][]const u8{
+/// Skipped under -Dtsan=true: test_blocking in test_hwm_pubsub needs the
+/// sender to get SNDHWM (2000) messages ahead of the reads it has been told
+/// about, which arrive once per 1 ms command-throttle window. A Debug TSan
+/// build on Apple silicon sends ~500 messages per window, so it never blocks;
+/// on Linux runners it is borderline and fails now and then.
+const conformance_tests_no_tsan_timing = [_][]const u8{
     "test_hwm_pubsub",
 };
 
 /// Skipped under -Dvalgrind=true and -Dcoverage=true: test_many_sockets is
 /// too slow there for upstream's 60 s alarm, and test_hwm_pubsub's blocking
 /// case needs the sender to get far ahead of the receiver's thread (see
-/// conformance_tests_no_tsan_macos), which Valgrind's one-thread-at-a-time
+/// conformance_tests_no_tsan_timing), which Valgrind's one-thread-at-a-time
 /// scheduling doesn't reliably allow.
 const conformance_tests_too_slow_instrumented = [_][]const u8{
     "test_hwm_pubsub",
@@ -258,7 +258,7 @@ pub fn build(b: *std.Build) void {
     for (conformance_tests) |name| {
         if (tsan and isOneOf(name, &conformance_tests_no_tsan)) continue;
         if (runner != .native and isOneOf(name, &conformance_tests_too_slow_instrumented)) continue;
-        if (tsan and target.result.os.tag == .macos and isOneOf(name, &conformance_tests_no_tsan_macos)) continue;
+        if (tsan and isOneOf(name, &conformance_tests_no_tsan_timing)) continue;
         conformance_step.dependOn(ct.run(name));
     }
     if (!draft) for (conformance_tests_stable_only) |name| conformance_step.dependOn(ct.run(name));

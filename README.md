@@ -35,13 +35,15 @@ with modern tooling.
 
 ## Status
 
-Phases 0–5 of 8 are done. The inproc, TCP and IPC transports work, speaking ZMTP 1.0 to 3.1 with the
-NULL, PLAIN and CURVE security mechanisms (and ZAP), with the PAIR, DEALER, ROUTER, REQ, REP, PUSH,
-PULL, PUB, SUB, XPUB, XSUB and STREAM socket types, plus `zmq_poll`, `zmq_poller`, `zmq_timers`,
-`zmq_proxy` and the socket monitor. 91 of libzmq's own tests pass against it, and every
-socket pair and security mechanism interoperates over TCP and IPC with the reference C libzmq in both
-directions. CURVE uses Zig's standard library crypto, so there is no libsodium dependency. The draft
-socket types are not implemented yet. See [PLAN.md](PLAN.md#9-status)
+Phases 0–5 of 8 are done and Phase 6 is under way. The inproc, TCP and IPC transports work, speaking
+ZMTP 1.0 to 3.1 with the NULL, PLAIN and CURVE security mechanisms (and ZAP), with the PAIR, DEALER,
+ROUTER, REQ, REP, PUSH, PULL, PUB, SUB, XPUB, XSUB and STREAM socket types and the thread-safe draft
+types CLIENT, SERVER, GATHER, SCATTER, CHANNEL and PEER, plus `zmq_poll`, `zmq_poller`, `zmq_timers`,
+`zmq_proxy` and the socket monitor. 92 of libzmq's own tests pass against it (104 in draft builds),
+and every socket pair and security mechanism interoperates over TCP and IPC with the reference C
+libzmq in both directions. CURVE uses Zig's standard library crypto, so there is no libsodium
+dependency. RADIO/DISH, DGRAM and the WS, UDP, SOCKS5 and vsock transports are not implemented yet.
+See [PLAN.md](PLAN.md#9-status)
 for details and the list of conformance tests that pass.
 
 ### Compatibility
@@ -62,7 +64,7 @@ for details and the list of conformance tests that pass.
 | Transports | ✅ `inproc`, `tcp` (IPv4/IPv6), `ipc` · ❌ `pgm`, `epgm`, `tipc`, `vmci`, `udp`, `ws` |
 | ZMTP | ✅ 1.0, 2.0, 3.0, 3.1 |
 | Security | ✅ NULL, PLAIN, CURVE + ZAP · ❌ GSSAPI (out of scope) |
-| Socket types | ✅ PAIR, REQ, REP, DEALER, ROUTER, PUB, SUB, XPUB, XSUB, PUSH, PULL, STREAM · ❌ draft types (Phase 6) |
+| Socket types | ✅ PAIR, REQ, REP, DEALER, ROUTER, PUB, SUB, XPUB, XSUB, PUSH, PULL, STREAM · ✅ draft: CLIENT, SERVER, GATHER, SCATTER, CHANNEL, PEER · ❌ RADIO, DISH, DGRAM (Phase 6) |
 | Zig | 0.17.0 |
 
 ✅ tested in CI · 🔨 compiles only · ⚠️ partial coverage · ❌ not supported

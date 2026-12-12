@@ -149,9 +149,8 @@ pub fn poll(items: ?[*]Item, nitems: c_int, timeout: c_long) err.Error!usize {
     return nevents;
 }
 
-/// See SocketPoller.isThreadSafe.
-fn isThreadSafe(_: *const SocketBase) bool {
-    return false;
+fn isThreadSafe(socket: *const SocketBase) bool {
+    return socket.thread_safe;
 }
 
 /// zmq_poll on top of SocketPoller, used when an item is a thread-safe

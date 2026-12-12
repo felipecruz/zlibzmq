@@ -4,9 +4,9 @@
 //! edge-triggered mailbox fd; whenever it fires, or on the first pass,
 //! ZMQ_EVENTS tells which events are actually pending.
 //!
-//! Thread-safe sockets (CLIENT, SERVER, ...) have no ZMQ_FD; libzmq polls
-//! them through one signaler per poller that the sockets wake. No such socket
-//! type exists yet, so that path is rejected (see `add`).
+//! Thread-safe sockets (CLIENT, SERVER, ...) have no ZMQ_FD: they wake one
+//! signaler per poller whenever a command arrives, and the poller watches
+//! that signaler's fd instead (first in the pollset).
 
 const std = @import("std");
 const c = @import("zmq_h");
@@ -14,6 +14,7 @@ const sys = @import("sys");
 const clock = @import("../core/clock.zig");
 const err = @import("../core/err.zig");
 const fd_ = @import("../os/fd.zig");
+const Signaler = @import("../core/signaler.zig");
 const SocketBase = @import("../sock/socket_base.zig").SocketBase;
 
 const Fd = fd_.Fd;
@@ -45,6 +46,10 @@ items: std.ArrayList(Item) = .empty,
 need_rebuild: bool = true,
 /// The pollset passed to poll(); its length is libzmq's _pollset_size.
 pollfds: std.ArrayList(sys.struct_pollfd) = .empty,
+/// Created with the first thread-safe socket; registered with each of them.
+signaler: ?*Signaler = null,
+/// The pollset starts with the signaler's fd.
+use_signaler: bool = false,
 
 comptime {
     std.debug.assert(@offsetOf(SocketPoller, "tag") == 0);
@@ -58,6 +63,15 @@ pub fn create(allocator: std.mem.Allocator) error{NoMem}!*SocketPoller {
 
 pub fn destroy(self: *SocketPoller) void {
     self.tag = tag_bad;
+    if (self.signaler) |sig| {
+        // Sockets closed in the meantime already dropped their signalers.
+        for (self.items.items) |item| {
+            const socket = item.socket orelse continue;
+            if (socket.checkTag() and isThreadSafe(socket)) socket.removeSignaler(sig);
+        }
+        sig.deinit();
+        self.allocator.destroy(sig);
+    }
     self.items.deinit(self.allocator);
     self.pollfds.deinit(self.allocator);
     self.allocator.destroy(self);
@@ -74,10 +88,9 @@ pub fn size(self: *const SocketPoller) usize {
 }
 
 /// libzmq asks the socket directly rather than through getsockopt, which
-/// fails once the context is terminated. All current socket types are
-/// non-thread-safe (ZMQ_THREAD_SAFE reads 0).
-fn isThreadSafe(_: *const SocketBase) bool {
-    return false;
+/// fails once the context is terminated.
+fn isThreadSafe(socket: *const SocketBase) bool {
+    return socket.thread_safe;
 }
 
 fn findSocket(self: *const SocketPoller, socket: *const SocketBase) ?usize {
@@ -92,11 +105,22 @@ fn findFd(self: *const SocketPoller, fd: Fd) ?usize {
 
 pub fn add(self: *SocketPoller, socket: *SocketBase, user_data: ?*anyopaque, events: c_short) err.Error!void {
     if (self.findSocket(socket) != null) return error.Inval;
-    // TODO(thread-safe sockets): create the poller's signaler on first use
-    // and register it with SocketBase.addSignaler, as libzmq does.
-    if (isThreadSafe(socket)) return error.NotSup;
-    self.items.append(self.allocator, .{ .socket = socket, .fd = 0, .user_data = user_data, .events = events }) catch
+    if (isThreadSafe(socket)) {
+        const sig = self.signaler orelse sig: {
+            const sig = self.allocator.create(Signaler) catch return error.NoMem;
+            sig.* = Signaler.init() catch |e| {
+                self.allocator.destroy(sig);
+                return e;
+            };
+            self.signaler = sig;
+            break :sig sig;
+        };
+        try socket.addSignaler(sig);
+    }
+    self.items.append(self.allocator, .{ .socket = socket, .fd = 0, .user_data = user_data, .events = events }) catch {
+        if (isThreadSafe(socket)) socket.removeSignaler(self.signaler.?);
         return error.NoMem;
+    };
     self.need_rebuild = true;
 }
 
@@ -122,6 +146,7 @@ pub fn modifyFd(self: *SocketPoller, fd: Fd, events: c_short) err.Error!void {
 pub fn remove(self: *SocketPoller, socket: *SocketBase) err.Error!void {
     const i = self.findSocket(socket) orelse return error.Inval;
     _ = self.items.orderedRemove(i);
+    if (isThreadSafe(socket)) socket.removeSignaler(self.signaler.?);
     self.need_rebuild = true;
 }
 
@@ -132,16 +157,28 @@ pub fn removeFd(self: *SocketPoller, fd: Fd) err.Error!void {
 }
 
 /// zmq_poller_fd: only pollers with thread-safe sockets have a signaler.
-pub fn signalerFd(_: *const SocketPoller) err.Error!Fd {
-    return error.Inval;
+pub fn signalerFd(self: *const SocketPoller) err.Error!Fd {
+    const sig = self.signaler orelse return error.Inval;
+    return sig.getFd();
 }
 
 fn rebuild(self: *SocketPoller) err.Error!void {
     self.pollfds.clearRetainingCapacity();
     self.need_rebuild = true;
+    self.use_signaler = false;
+    for (self.items.items) |item| {
+        const socket = item.socket orelse continue;
+        if (item.events != 0 and isThreadSafe(socket)) {
+            self.use_signaler = true;
+            self.pollfds.append(self.allocator, .{ .fd = self.signaler.?.getFd(), .events = sys.POLLIN, .revents = 0 }) catch
+                return error.NoMem;
+            break;
+        }
+    }
     for (self.items.items) |*item| {
         if (item.events == 0) continue;
         if (item.socket) |socket| {
+            if (isThreadSafe(socket)) continue;
             var fd: Fd = undefined;
             var len: usize = @sizeOf(Fd);
             // Cannot fail for a non-thread-safe socket, unless its context
@@ -240,6 +277,7 @@ pub fn wait(self: *SocketPoller, events: []Event, timeout: c_long) err.Error!usi
 
         const rc = sys.poll(self.pollfds.items.ptr, @intCast(self.pollfds.items.len), poll_timeout);
         if (rc == -1) return err.lastError();
+        if (self.use_signaler and self.pollfds.items[0].revents & sys.POLLIN != 0) self.signaler.?.recv();
 
         const found = try self.checkEvents(events);
         if (found > 0) {

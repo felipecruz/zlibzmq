@@ -142,6 +142,10 @@ jobs:
         run: zig build test -Dtsan=true
       - name: Conformance tests under ThreadSanitizer
         run: zig build conformance -Dtsan=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
+      # The thread-safe socket types exist in draft builds only.
+      - name: Draft conformance tests under ThreadSanitizer
+        if: runner.os == 'Linux'
+        run: zig build conformance -Ddraft=true -Dtsan=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
 
   valgrind:
     name: valgrind (ubuntu-latest)

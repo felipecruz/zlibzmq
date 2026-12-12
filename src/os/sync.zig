@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const pc = std.c;
+const sys = @import("sys");
 
 pub const Mutex = struct {
     inner: pc.pthread_mutex_t = .{},
@@ -22,6 +23,16 @@ pub const Mutex = struct {
 
     pub fn deinit(self: *Mutex) void {
         _ = pc.pthread_mutex_destroy(&self.inner);
+    }
+
+    /// A mutex the owning thread may lock again (libzmq's mutex_t always is).
+    /// Waiting on a condition with it releases one level only.
+    pub fn initRecursive(self: *Mutex) void {
+        var attr: sys.pthread_mutexattr_t = undefined;
+        std.debug.assert(sys.pthread_mutexattr_init(&attr) == 0);
+        defer _ = sys.pthread_mutexattr_destroy(&attr);
+        std.debug.assert(sys.pthread_mutexattr_settype(&attr, sys.PTHREAD_MUTEX_RECURSIVE) == 0);
+        std.debug.assert(sys.pthread_mutex_init(@ptrCast(&self.inner), &attr) == 0);
     }
 };
 
@@ -80,4 +91,15 @@ test "condition timeout" {
     m.lock();
     defer m.unlock();
     try std.testing.expect(!cv.timedWait(&m, 10));
+}
+
+test "recursive mutex" {
+    comptime std.debug.assert(@sizeOf(pc.pthread_mutex_t) == @sizeOf(sys.pthread_mutex_t));
+    var m: Mutex = .{};
+    m.initRecursive();
+    defer m.deinit();
+    m.lock();
+    m.lock();
+    m.unlock();
+    m.unlock();
 }

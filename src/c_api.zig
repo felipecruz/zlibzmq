@@ -451,12 +451,14 @@ pub fn zmq_leave(s: ?*anyopaque, group: [*c]const u8) callconv(.c) c_int {
     return fail(c_int, error.NotSup);
 }
 pub fn zmq_connect_peer(s: ?*anyopaque, addr: [*c]const u8) callconv(.c) u32 {
-    _ = .{ s, addr };
-    return notImplemented(u32);
+    const socket = asSocket(s) orelse return fail(u32, error.NotSock);
+    if (addr == null) return fail(u32, error.Inval);
+    return socket.connectPeer(std.mem.span(addr)) catch |e| fail(u32, e);
 }
 pub fn zmq_disconnect_peer(s: ?*anyopaque, routing_id: u32) callconv(.c) c_int {
-    _ = .{ s, routing_id };
-    return notImplemented(c_int);
+    const socket = asSocket(s) orelse return fail(c_int, error.NotSock);
+    socket.disconnectPeer(routing_id) catch |e| return fail(c_int, e);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,4 +1213,58 @@ test "a ZAP reply for a dropped connection does not reach the reconnection" {
         got += (try recvFrame(peer, reply[got..])).len;
     }
     try std.testing.expectEqualStrings(err_cmd, reply[66..][0..err_cmd.len]);
+}
+
+test "thread-safe sockets: one thread blocks in recv while another sends" {
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const server = zmq_socket(ctx, c.ZMQ_SERVER).?;
+    const client = zmq_socket(ctx, c.ZMQ_CLIENT).?;
+    defer for ([_]?*anyopaque{ client, server }) |s| {
+        _ = zmq_close(s);
+    };
+    var flag: c_int = 0;
+    var size: usize = @sizeOf(c_int);
+    try std.testing.expectEqual(0, zmq_getsockopt(client, c.ZMQ_THREAD_SAFE, &flag, &size));
+    try std.testing.expectEqual(1, flag);
+    var fd: c.zmq_fd_t = 0;
+    size = @sizeOf(c.zmq_fd_t);
+    try expectErrno(c.EINVAL, zmq_getsockopt(client, c.ZMQ_FD, &fd, &size));
+    try expectErrno(c.EINVAL, sendStr(client, "part", c.ZMQ_SNDMORE));
+
+    try std.testing.expectEqual(0, zmq_bind(server, "inproc://thread-safe"));
+    try std.testing.expectEqual(0, zmq_connect(client, "inproc://thread-safe"));
+
+    // The receiver blocks on the client while this thread keeps using it.
+    const Receiver = struct {
+        fn run(arg: ?*anyopaque) callconv(.c) void {
+            const s = arg.?;
+            for (0..100) |_| {
+                var buf: [16]u8 = undefined;
+                if (zmq_recv(s, &buf, buf.len, 0) != 5) @panic("recv");
+            }
+        }
+    };
+    const thread = zmq_threadstart(Receiver.run, client).?;
+    for (0..100) |_| {
+        try std.testing.expectEqual(4, sendStr(client, "ping", 0));
+        var msg: Msg = undefined;
+        try std.testing.expectEqual(0, zmq_msg_init(&msg));
+        try std.testing.expectEqual(4, zmq_msg_recv(&msg, server, 0));
+        const id = zmq_msg_routing_id(&msg);
+        try std.testing.expect(id != 0);
+        try std.testing.expectEqual(0, zmq_msg_close(&msg));
+        try std.testing.expectEqual(0, zmq_msg_init_size(&msg, 5));
+        @memcpy(@as([*]u8, @ptrCast(zmq_msg_data(&msg)))[0..5], "reply");
+        try std.testing.expectEqual(0, zmq_msg_set_routing_id(&msg, id));
+        try std.testing.expectEqual(5, zmq_msg_send(&msg, server, 0));
+    }
+    zmq_threadclose(thread);
+
+    // A reply to an unknown peer.
+    var msg: Msg = undefined;
+    try std.testing.expectEqual(0, zmq_msg_init_size(&msg, 1));
+    try std.testing.expectEqual(0, zmq_msg_set_routing_id(&msg, 0xdead));
+    try expectErrno(c.EHOSTUNREACH, zmq_msg_send(&msg, server, 0));
+    try std.testing.expectEqual(0, zmq_msg_close(&msg));
 }

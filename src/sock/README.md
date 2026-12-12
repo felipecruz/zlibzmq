@@ -37,6 +37,8 @@ classDiagram
         sub: Sub
         xpub: XPub
         xsub: XSub
+        stream: Stream
+        client / server / gather / scatter / channel / peer
     }
     class XPub {
         subscriptions: Mtrie(*Pipe)
@@ -116,6 +118,29 @@ classDiagram
 | `xpipeTerminated` | `Pipe` after its termination handshake | forget the pipe |
 | `xsetsockopt` / `xgetsockopt` (optional) | `SocketBase.setsockopt` / `getsockopt`, before the generic options | type-specific options; return `true` if they handled the option |
 | `initOptions`, `deinit` (optional) | `create` / `destroy` | defaults, cleanup |
+
+## Thread-safe sockets (CLIENT, SERVER, GATHER, SCATTER, CHANNEL, PEER)
+
+A variant that declares `pub const thread_safe = true` makes `SocketBase`
+work as libzmq's `_thread_safe` sockets:
+
+- Every public entry point (`send`, `recv`, `setsockopt`, `bind`, `close`,
+  ...) holds `sync`, a **recursive** mutex: an API call may send a command
+  to the socket itself (e.g. `bind` launching a listener as its child), and
+  that command goes through the same lock.
+- The mailbox is a `SafeMailbox`: commands sit in a ypipe guarded by `sync`,
+  and a blocked `send`/`recv` waits on its condition variable, which
+  releases `sync` so other threads can use the socket meanwhile.
+- There is no `ZMQ_FD` (it fails with `EINVAL`). Instead the mailbox wakes
+  registered signalers: each `zmq_poller` holding the socket registers one
+  (polled first in its pollset, `zmq_poller_fd` exposes it), and the reaper
+  registers its own once the socket is closed. `zmq_poll` switches to a
+  `zmq_poller` internally when an item is thread-safe.
+
+None of these types allows multipart messages: sending with `ZMQ_SNDMORE`
+fails with `EINVAL`, and multipart messages from peers are dropped. SERVER
+and PEER give each peer a 32-bit routing id, carried in the message
+(`zmq_msg_routing_id` / `zmq_msg_set_routing_id`) rather than in a frame.
 
 ## PUB / SUB
 

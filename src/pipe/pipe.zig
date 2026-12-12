@@ -138,6 +138,8 @@ pub const Pipe = struct {
     delay: bool = true,
     /// Routing id assigned by a ROUTER socket (owned).
     routing_id: []u8 = &.{},
+    /// Routing id assigned by a SERVER socket.
+    server_routing_id: u32 = 0,
     conflate: bool,
     /// Inproc connect before bind: the peer end isn't attached to a socket
     /// yet and still carries our thread id, so no command may be sent to it.

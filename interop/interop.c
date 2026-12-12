@@ -42,6 +42,30 @@
 #error "build with -DINTEROP_IMPL=\"<implementation name>\""
 #endif
 
+/* Draft socket types; a stable zmq.h leaves them out, but libzmq 4.3 creates
+ * them in every build. */
+#ifndef ZMQ_SERVER
+#define ZMQ_SERVER 12
+#define ZMQ_CLIENT 13
+#define ZMQ_GATHER 16
+#define ZMQ_SCATTER 17
+#define ZMQ_PEER 19
+#define ZMQ_CHANNEL 20
+#endif
+
+/* Draft functions, looked up at run time: a stable libzmq build may not
+ * export them, and the scenarios that need them are then skipped. */
+typedef int (*msg_set_routing_id_fn) (zmq_msg_t *, uint32_t);
+typedef uint32_t (*msg_routing_id_fn) (zmq_msg_t *);
+typedef uint32_t (*connect_peer_fn) (void *, const char *);
+static const char *const draft_functions[] = {
+  "zmq_msg_set_routing_id", "zmq_msg_routing_id", "zmq_connect_peer"};
+
+static void *draft_function (const char *name)
+{
+    return dlsym (RTLD_DEFAULT, name);
+}
+
 extern char **environ;
 
 /* ------------------------------------------------------------------ */
@@ -266,7 +290,8 @@ typedef struct
     const char *peer; /* the peer's Socket-Type */
     int has_zap;      /* a ZAP handler thread runs in ctx */
     pthread_t zap;
-    void *mon; /* monitor opened by setup, before bind/connect */
+    void *mon;        /* monitor opened by setup, before bind/connect */
+    uint32_t peer_id; /* PEER: routing id from zmq_connect_peer, or 0 */
 } side_t;
 
 typedef struct
@@ -275,6 +300,7 @@ typedef struct
     int type[2]; /* socket types of roles A and B */
     void (*setup) (side_t *, int role);
     void (*run) (side_t *, int role);
+    int needs_draft_functions;
 } scenario_t;
 
 /* Request/reply style exchange: role A sends sizes[i] with seed i, B echoes
@@ -824,6 +850,75 @@ static void stream_expect (void *s, const char *text)
         die ("stream received %.*s, expected %s", (int) want, buf, text);
 }
 
+/* ------------------------------------------------------------------ */
+/* Draft socket types (single-part messages only)                       */
+
+static void send_payload_to (void *s, size_t size, unsigned seed, uint32_t id)
+{
+    zmq_msg_t msg;
+    if (zmq_msg_init_size (&msg, size) == -1)
+        die ("msg_init_size");
+    unsigned char *data = (unsigned char *) zmq_msg_data (&msg);
+    for (size_t i = 0; i < size; i++)
+        data[i] = pattern (i, seed);
+    msg_set_routing_id_fn set_id =
+      (msg_set_routing_id_fn) draft_function ("zmq_msg_set_routing_id");
+    if (set_id (&msg, id) == -1)
+        die ("msg_set_routing_id %u", id);
+    if (zmq_msg_send (&msg, s, 0) != (int) size)
+        die ("send payload %zu to %u", size, id);
+}
+
+/* Receives a payload and returns the routing id the message came with. */
+static uint32_t expect_payload_from (void *s, size_t size, unsigned seed, const char *peer_type)
+{
+    zmq_msg_t msg;
+    recv_frame (s, &msg, 0, peer_type);
+    msg_routing_id_fn get_id = (msg_routing_id_fn) draft_function ("zmq_msg_routing_id");
+    const uint32_t id = get_id (&msg);
+    if (id == 0)
+        die ("message without a routing id");
+    if (zmq_msg_size (&msg) != size)
+        die ("payload of %zu bytes, expected %zu", zmq_msg_size (&msg), size);
+    const unsigned char *data = (const unsigned char *) zmq_msg_data (&msg);
+    for (size_t i = 0; i < size; i++)
+        if (data[i] != pattern (i, seed))
+            die ("payload of %zu bytes differs at offset %zu", size, i);
+    zmq_msg_close (&msg);
+    return id;
+}
+
+/* CLIENT sends, SERVER replies to the routing id the request came with. */
+static void run_client_server (side_t *x, int role)
+{
+    for (unsigned i = 0; i < NSIZES; i++) {
+        if (role == 0) {
+            send_payload (x->s, sizes[i], i, 0);
+            expect_payload (x->s, sizes[i], i + 1, 0, x->peer);
+        } else {
+            const uint32_t id = expect_payload_from (x->s, sizes[i], i, x->peer);
+            send_payload_to (x->s, sizes[i], i + 1, id);
+        }
+    }
+}
+
+/* Two PEERs: the connecting one knows the other's routing id from
+ * zmq_connect_peer and speaks first; the binding one replies. */
+static void run_peer (side_t *x, int role)
+{
+    (void) role;
+    for (unsigned i = 0; i < NSIZES; i++) {
+        if (x->peer_id) {
+            send_payload_to (x->s, sizes[i], i, x->peer_id);
+            if (expect_payload_from (x->s, sizes[i], i + 1, x->peer) != x->peer_id)
+                die ("reply from another routing id");
+        } else {
+            const uint32_t id = expect_payload_from (x->s, sizes[i], i, x->peer);
+            send_payload_to (x->s, sizes[i], i + 1, id);
+        }
+    }
+}
+
 static void run_stream (side_t *x, int role)
 {
     zmq_msg_t id;
@@ -868,6 +963,10 @@ static const scenario_t scenarios[] = {
   {"curve-xpub-sub", {ZMQ_XPUB, ZMQ_SUB}, setup_curve_xpub_sub, run_pubsub},
   {"curve-bad-server-key", {ZMQ_DEALER, ZMQ_ROUTER},
    setup_curve_bad_server_key, run_curve_bad_server_key},
+  {"client-server", {ZMQ_CLIENT, ZMQ_SERVER}, NULL, run_client_server, 1},
+  {"scatter-gather", {ZMQ_SCATTER, ZMQ_GATHER}, NULL, run_push_pull},
+  {"channel", {ZMQ_CHANNEL, ZMQ_CHANNEL}, NULL, run_req_rep},
+  {"peer", {ZMQ_PEER, ZMQ_PEER}, NULL, run_peer, 1},
 };
 #define NSCENARIOS (sizeof scenarios / sizeof scenarios[0])
 
@@ -886,6 +985,12 @@ static const char *type_name (int type)
         case ZMQ_XPUB: return "XPUB";
         case ZMQ_XSUB: return "XSUB";
         case ZMQ_STREAM: return "STREAM";
+        case ZMQ_SERVER: return "SERVER";
+        case ZMQ_CLIENT: return "CLIENT";
+        case ZMQ_GATHER: return "GATHER";
+        case ZMQ_SCATTER: return "SCATTER";
+        case ZMQ_PEER: return "PEER";
+        case ZMQ_CHANNEL: return "CHANNEL";
         default: return "?";
     }
 }
@@ -939,6 +1044,11 @@ static int run_side (const char *name,
             die ("getsockopt ZMQ_LAST_ENDPOINT");
         printf ("%s\n", last);
         fflush (stdout);
+    } else if (sc->type[role] == ZMQ_PEER) {
+        connect_peer_fn connect_peer = (connect_peer_fn) draft_function ("zmq_connect_peer");
+        x.peer_id = connect_peer (x.s, endpoint);
+        if (x.peer_id == 0)
+            die ("connect_peer %s", endpoint);
     } else if (zmq_connect (x.s, endpoint) == -1)
         die ("connect %s", endpoint);
 
@@ -1054,6 +1164,22 @@ static int whoami (void)
     return 0;
 }
 
+/* Exits 0 if this build's library exports the draft functions some
+ * scenarios need. */
+static int has_draft_functions (void)
+{
+    for (size_t i = 0; i < sizeof draft_functions / sizeof draft_functions[0]; i++)
+        if (!draft_function (draft_functions[i]))
+            return 1;
+    return 0;
+}
+
+static int run_has_draft_functions (const char *exe)
+{
+    char *argv[] = {(char *) exe, "--has-draft-functions", NULL};
+    return reap (spawn (exe, argv, NULL), now_ms () + 5000) == 0;
+}
+
 static int capture_whoami (const char *exe, char *buf, size_t size)
 {
     char *argv[] = {(char *) exe, "--whoami", NULL};
@@ -1086,6 +1212,10 @@ static int drive (const char *self, const char *peer, const char *filter)
     const char *local_name = INTEROP_IMPL;
     const char *peer_name = them;
     *strchr (them, ' ') = 0;
+    const int draft_ok = run_has_draft_functions (self) && run_has_draft_functions (peer);
+    if (!draft_ok)
+        printf ("%s lacks zmq_msg_routing_id & co., skipping the scenarios that "
+                "need them\n", run_has_draft_functions (self) ? peer_name : local_name);
 
     transport_t transports[3] = {{"tcp", "tcp://127.0.0.1:*"},
                                  {"ipc", "ipc://*"},
@@ -1099,6 +1229,8 @@ static int drive (const char *self, const char *peer, const char *filter)
         for (size_t i = 0; i < NSCENARIOS; i++) {
             const scenario_t *sc = &scenarios[i];
             if (filter && !strstr (sc->name, filter))
+                continue;
+            if (sc->needs_draft_functions && !draft_ok)
                 continue;
             for (int local_role = 0; local_role < 2; local_role++)
                 for (int local_binds = 1; local_binds >= 0; local_binds--) {
@@ -1153,6 +1285,8 @@ int main (int argc, char *argv[])
 {
     if (argc == 2 && strcmp (argv[1], "--whoami") == 0)
         return whoami ();
+    if (argc == 2 && strcmp (argv[1], "--has-draft-functions") == 0)
+        return has_draft_functions ();
     if (argc == 6 && strcmp (argv[1], "--side") == 0)
         return run_side (argv[2], argv[3], argv[4], argv[5]);
     if (argc == 2 || argc == 3) {

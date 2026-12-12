@@ -13,12 +13,14 @@ const conformance_tests = [_][]const u8{
     "test_conflate",
     "test_connect_resolve",
     "test_connect_rid",
+    "test_ctx_destroy",
     "test_ctx_options",
     "test_diffserv",
     "test_disconnect_inproc",
     "test_filter_ipc",
     "test_fork",
     "test_getsockopt_memset",
+    "test_heartbeats",
     "test_hwm",
     "test_hwm_pubsub",
     "test_immediate",
@@ -84,6 +86,7 @@ const conformance_tests = [_][]const u8{
     "test_timeo",
     "test_timers",
     "test_unbind_wildcard",
+    "test_use_fd",
     "test_xpub_manual",
     "test_xpub_nodrop",
     "test_xpub_topic",
@@ -97,18 +100,21 @@ const conformance_tests = [_][]const u8{
 /// test_heartbeats, test_use_fd and test_ctx_destroy; pipe stats for
 /// test_monitor).
 const conformance_tests_stable_only = [_][]const u8{
-    "test_ctx_destroy",
-    "test_heartbeats",
     "test_monitor",
-    "test_use_fd",
 };
 
 /// Expected to pass only with -Ddraft=true: tests of draft APIs that the
-/// stable build compiles out. test_poller is not here yet: it passes all
-/// but its CLIENT/SERVER subtests.
+/// stable build compiles out.
 const conformance_tests_draft_only = [_][]const u8{
+    "test_channel",
+    "test_client_server",
     "test_msg_init",
+    "test_peer",
+    "test_peer_disconnect",
+    "test_poller",
     "test_pubsub_topics_count",
+    "test_scatter_gather",
+    "test_thread_safe",
     "test_xpub_manual_last_value",
     "test_xsub_verbose",
     "test_zmq_ppoll_fd",

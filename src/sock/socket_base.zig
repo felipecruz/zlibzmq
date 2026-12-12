@@ -13,7 +13,10 @@ const err = @import("../core/err.zig");
 const clock = @import("../core/clock.zig");
 const Msg = @import("../core/msg.zig").Msg;
 const Flags = @import("../core/msg.zig").Flags;
-const Mailbox = @import("../core/mailbox.zig").Mailbox;
+const mailbox_ = @import("../core/mailbox.zig");
+const Mailbox = mailbox_.Mailbox;
+const SafeMailbox = mailbox_.SafeMailbox;
+const Signaler = @import("../core/signaler.zig");
 const Object = @import("../actor/object.zig").Object;
 const Own = @import("../actor/own.zig").Own;
 const Command = @import("../actor/command.zig").Command;
@@ -42,6 +45,12 @@ const Sub = @import("sub.zig").Sub;
 const XPub = @import("xpub.zig").XPub;
 const XSub = @import("xsub.zig").XSub;
 const Stream = @import("stream.zig").Stream;
+const Client = @import("client.zig").Client;
+const Server = @import("server.zig").Server;
+const Gather = @import("gather.zig").Gather;
+const Scatter = @import("scatter.zig").Scatter;
+const Channel = @import("channel.zig").Channel;
+const Peer = @import("peer.zig").Peer;
 
 /// Process commands at most once per this many recv calls on the fast path.
 const inbound_poll_rate = 100;
@@ -64,6 +73,12 @@ pub const Variant = union(enum) {
     xpub: XPub,
     xsub: XSub,
     stream: Stream,
+    client: Client,
+    server: Server,
+    gather: Gather,
+    scatter: Scatter,
+    channel: Channel,
+    peer: Peer,
 };
 
 /// An outbound inproc connection, kept so zmq_disconnect can find its pipe.
@@ -83,6 +98,19 @@ const EndpointEntry = struct {
     pipe: ?*Pipe,
 };
 
+/// A socket's command mailbox: an fd-backed one for ordinary sockets, a
+/// condition-variable one sharing the socket's lock for thread-safe types.
+pub const SocketMailbox = union(enum) {
+    plain: Mailbox(Command),
+    safe: SafeMailbox(Command),
+
+    pub fn send(self: *SocketMailbox, cmd: Command) err.Error!void {
+        return switch (self.*) {
+            inline else => |*m| m.send(cmd),
+        };
+    }
+};
+
 const tag_good: u32 = 0xbaddecaf;
 const tag_bad: u32 = 0xdeadbeef;
 
@@ -90,7 +118,14 @@ pub const SocketBase = struct {
     own: Own,
     /// Checked by the C API to catch invalid or closed socket pointers.
     tag: u32 = tag_good,
-    mailbox: Mailbox(Command),
+    /// CLIENT, SERVER, ...: every API call holds `sync`, which the safe
+    /// mailbox releases while waiting (libzmq's _thread_safe/_sync). It is
+    /// recursive: an API call may send a command to the socket itself.
+    thread_safe: bool,
+    sync: sync.Mutex = .{},
+    mailbox: SocketMailbox,
+    /// Thread-safe sockets have no mailbox fd; the reaper polls this instead.
+    reaper_signaler: ?Signaler = null,
     pipes: std.ArrayList(*Pipe) = .empty,
     inprocs: std.ArrayList(Inproc) = .empty,
     endpoints: std.ArrayList(EndpointEntry) = .empty,
@@ -146,6 +181,12 @@ pub const SocketBase = struct {
             c.ZMQ_XPUB => .{ .xpub = .init(ctx.allocator) },
             c.ZMQ_XSUB => .{ .xsub = .init(ctx.allocator) },
             c.ZMQ_STREAM => .{ .stream = .init() },
+            c.ZMQ_CLIENT => .{ .client = .{} },
+            c.ZMQ_SERVER => .{ .server = .init() },
+            c.ZMQ_GATHER => .{ .gather = .{} },
+            c.ZMQ_SCATTER => .{ .scatter = .{} },
+            c.ZMQ_CHANNEL => .{ .channel = .{} },
+            c.ZMQ_PEER => .{ .peer = .init() },
             else => return error.Inval,
         };
         const self = ctx.allocator.create(SocketBase) catch return error.NoMem;
@@ -158,12 +199,22 @@ pub const SocketBase = struct {
         opts.linger.store(if (ctx.blocky) -1 else 0, .monotonic);
         opts.zero_copy = ctx.zero_copy;
 
+        const thread_safe = switch (variant) {
+            inline else => |v| @hasDecl(@TypeOf(v), "thread_safe") and @TypeOf(v).thread_safe,
+        };
         self.* = .{
             .own = .{ .object = .{ .ctx = ctx, .tid = tid, .kind = .socket }, .options = opts },
-            .mailbox = undefined,
+            .thread_safe = thread_safe,
+            .mailbox = if (thread_safe) .{ .safe = undefined } else .{ .plain = undefined },
             .variant = variant,
         };
-        try self.mailbox.init(ctx.allocator);
+        switch (self.mailbox) {
+            .plain => |*m| try m.init(ctx.allocator),
+            .safe => |*m| {
+                self.sync.initRecursive();
+                try m.init(ctx.allocator, &self.sync);
+            },
+        }
         switch (self.variant) {
             inline else => |*v| if (@hasDecl(@TypeOf(v.*), "initOptions")) v.initOptions(&self.own.options),
         }
@@ -178,7 +229,11 @@ pub const SocketBase = struct {
         switch (self.variant) {
             inline else => |*v| if (@hasDecl(@TypeOf(v.*), "deinit")) v.deinit(a),
         }
-        self.mailbox.deinit();
+        switch (self.mailbox) {
+            inline else => |*m| m.deinit(),
+        }
+        if (self.reaper_signaler) |*rs| rs.deinit();
+        self.sync.deinit();
         self.pipes.deinit(a);
         for (self.inprocs.items) |i| a.free(i.uri);
         self.inprocs.deinit(a);
@@ -196,8 +251,19 @@ pub const SocketBase = struct {
     }
 
     // --- public API ---------------------------------------------------------
+    // Each entry point holds `sync` for thread-safe sockets.
+
+    fn lock(self: *SocketBase) void {
+        if (self.thread_safe) self.sync.lock();
+    }
+
+    fn unlock(self: *SocketBase) void {
+        if (self.thread_safe) self.sync.unlock();
+    }
 
     pub fn setsockopt(self: *SocketBase, option: c_int, optval: []const u8) err.Error!void {
+        self.lock();
+        defer self.unlock();
         if (self.ctx_terminated) return error.Term;
         // Socket-type specific options first.
         const handled = switch (self.variant) {
@@ -215,6 +281,8 @@ pub const SocketBase = struct {
     }
 
     pub fn getsockopt(self: *SocketBase, option: c_int, optval: []u8, optvallen: *usize) err.Error!void {
+        self.lock();
+        defer self.unlock();
         if (self.ctx_terminated) return error.Term;
         // Socket-type specific options first.
         const handled = switch (self.variant) {
@@ -223,7 +291,11 @@ pub const SocketBase = struct {
         if (handled) return;
         switch (option) {
             c.ZMQ_RCVMORE => return options_.putValue(c_int, optval, optvallen, @intFromBool(self.rcvmore)),
-            c.ZMQ_FD => return options_.putValue(c_int, optval, optvallen, self.mailbox.getFd()),
+            c.ZMQ_FD => return switch (self.mailbox) {
+                .plain => |*m| options_.putValue(c_int, optval, optvallen, m.getFd()),
+                // Thread-safe sockets are polled with zmq_poller instead.
+                .safe => error.Inval,
+            },
             c.ZMQ_EVENTS => {
                 try self.processCommands(0, false);
                 var events: i32 = 0;
@@ -232,7 +304,7 @@ pub const SocketBase = struct {
                 return options_.putValue(c_int, optval, optvallen, events);
             },
             c.ZMQ_LAST_ENDPOINT => return options_.putString(optval, optvallen, self.last_endpoint.items),
-            c.ZMQ_THREAD_SAFE => return options_.putValue(c_int, optval, optvallen, 0),
+            c.ZMQ_THREAD_SAFE => return options_.putValue(c_int, optval, optvallen, @intFromBool(self.thread_safe)),
             else => return self.own.options.getsockopt(option, optval, optvallen),
         }
     }
@@ -249,6 +321,8 @@ pub const SocketBase = struct {
     }
 
     pub fn bind(self: *SocketBase, uri: []const u8) err.Error!void {
+        self.lock();
+        defer self.unlock();
         if (self.ctx_terminated) return error.Term;
         try self.processCommands(0, false);
         const parsed = try parseUri(uri);
@@ -275,6 +349,8 @@ pub const SocketBase = struct {
     }
 
     pub fn connect(self: *SocketBase, uri: []const u8) err.Error!void {
+        self.lock();
+        defer self.unlock();
         if (self.ctx_terminated) return error.Term;
         try self.processCommands(0, false);
         const parsed = try parseUri(uri);
@@ -414,6 +490,12 @@ pub const SocketBase = struct {
     /// connections; disconnecting terminates the pipes of our connects to
     /// `uri`, after the peer has read what is already queued.
     pub fn termEndpoint(self: *SocketBase, uri: []const u8) err.Error!void {
+        self.lock();
+        defer self.unlock();
+        return self.termEndpointLocked(uri);
+    }
+
+    fn termEndpointLocked(self: *SocketBase, uri: []const u8) err.Error!void {
         if (self.ctx_terminated) return error.Term;
         // Commands may still hold pipes we're about to terminate.
         try self.processCommands(0, false);
@@ -487,6 +569,8 @@ pub const SocketBase = struct {
 
     /// Sends `msg`. On success the message is reset to empty.
     pub fn send(self: *SocketBase, msg: *Msg, flags: c_int) err.Error!void {
+        self.lock();
+        defer self.unlock();
         if (self.ctx_terminated) return error.Term;
         if (!msg.check()) return error.Fault;
 
@@ -533,6 +617,8 @@ pub const SocketBase = struct {
 
     /// Receives into `msg` (an initialised message, whose content is released).
     pub fn recv(self: *SocketBase, msg: *Msg, flags: c_int) err.Error!void {
+        self.lock();
+        defer self.unlock();
         if (self.ctx_terminated) return error.Term;
         if (!msg.check()) return error.Fault;
 
@@ -687,6 +773,8 @@ pub const SocketBase = struct {
     /// zmq_socket_get_peer_state (ROUTER only): ZMQ_POLLOUT if a message
     /// to `routing_id` can be sent without blocking.
     pub fn getPeerState(self: *SocketBase, routing_id: []const u8) err.Error!c_int {
+        self.lock();
+        defer self.unlock();
         const router: *Router = switch (self.variant) {
             .router => |*r| r,
             else => return error.NotSup,
@@ -698,8 +786,51 @@ pub const SocketBase = struct {
     /// zmq_close: hand the socket to the reaper, which finishes termination
     /// asynchronously.
     pub fn close(self: *SocketBase) void {
+        self.lock();
+        defer self.unlock();
+        // Pollers must not be woken for a socket that is going away.
+        if (self.mailbox == .safe) self.mailbox.safe.clearSignalers();
         @atomicStore(u32, &self.tag, tag_bad, .release);
         self.own.object.sendReap(self);
+    }
+
+    /// zmq_disconnect_peer (SERVER and PEER).
+    pub fn disconnectPeer(self: *SocketBase, routing_id: u32) err.Error!void {
+        self.lock();
+        defer self.unlock();
+        return switch (self.variant) {
+            .server => |*sv| sv.disconnectPeer(routing_id),
+            .peer => |*p| p.server.disconnectPeer(routing_id),
+            else => error.NotSup,
+        };
+    }
+
+    /// zmq_connect_peer (PEER only): connects and returns the routing id of
+    /// the new connection.
+    pub fn connectPeer(self: *SocketBase, uri: []const u8) err.Error!u32 {
+        self.lock();
+        defer self.unlock();
+        const peer = switch (self.variant) {
+            .peer => |*p| p,
+            else => return error.NotSup,
+        };
+        // The routing id comes from the pipe, which IMMEDIATE defers.
+        if (self.own.options.immediate == 1) return error.Fault;
+        try self.connect(uri);
+        return peer.last_routing_id;
+    }
+
+    /// zmq_poller: wake `signaler` whenever a command arrives.
+    pub fn addSignaler(self: *SocketBase, signaler: *Signaler) error{NoMem}!void {
+        self.sync.lock();
+        defer self.sync.unlock();
+        try self.mailbox.safe.addSignaler(signaler);
+    }
+
+    pub fn removeSignaler(self: *SocketBase, signaler: *Signaler) void {
+        self.sync.lock();
+        defer self.sync.unlock();
+        self.mailbox.safe.removeSignaler(signaler);
     }
 
     pub fn hasIn(self: *SocketBase) bool {
@@ -797,7 +928,10 @@ pub const SocketBase = struct {
         // Wait (up to `timeout`) for the first command, then drain the rest.
         var first = true;
         while (true) : (first = false) {
-            if (self.mailbox.recv(if (first) timeout else 0)) |cmd| {
+            const received = switch (self.mailbox) {
+                inline else => |*m| m.recv(if (first) timeout else 0),
+            };
+            if (received) |cmd| {
                 cmd.destination.processCommand(cmd);
             } else |e| switch (e) {
                 error.Intr => if (first) return error.Intr,
@@ -835,7 +969,7 @@ pub const SocketBase = struct {
             .term_ack => self.own.processTermAck(),
             .term_endpoint => |ep| {
                 // A session gave up on its endpoint.
-                self.termEndpoint(ep) catch {};
+                self.termEndpointLocked(ep) catch {};
                 self.allocator().free(ep);
             },
             else => unreachable,
@@ -864,14 +998,32 @@ pub const SocketBase = struct {
     /// terminating.
     pub fn startReaping(self: *SocketBase, poller: *Poller) void {
         self.poller = poller;
-        self.handle = poller.addFd(self.mailbox.getFd(), .{ .ptr = self, .vtable = &poll_sink_vtable }) catch @panic("out of memory");
+        const fd = switch (self.mailbox) {
+            .plain => |*m| m.getFd(),
+            .safe => |*m| fd: {
+                self.sync.lock();
+                defer self.sync.unlock();
+                self.reaper_signaler = Signaler.init() catch @panic("out of file descriptors");
+                const rs = &self.reaper_signaler.?;
+                m.addSignaler(rs) catch @panic("out of memory");
+                // Commands may already be queued.
+                rs.send();
+                break :fd rs.getFd();
+            },
+        };
+        self.handle = poller.addFd(fd, .{ .ptr = self, .vtable = &poll_sink_vtable }) catch @panic("out of memory");
         poller.setPollin(self.handle.?);
         self.own.terminate();
         self.checkDestroy();
     }
 
     fn inEvent(self: *SocketBase) void {
-        self.processCommands(0, false) catch {};
+        {
+            self.lock();
+            defer self.unlock();
+            if (self.reaper_signaler) |*rs| rs.recv();
+            self.processCommands(0, false) catch {};
+        }
         self.checkDestroy();
     }
 

@@ -1,5 +1,8 @@
 # zlibzmq
 
+[![CI](https://github.com/felipecruz/zlibzmq/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/felipecruz/zlibzmq/actions/workflows/ci.yml)
+[![coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/felipecruz/zlibzmq/badges/coverage.json)](https://github.com/felipecruz/zlibzmq/actions/workflows/ci.yml)
+
 A drop-in replacement for [libzmq](https://github.com/zeromq/libzmq), written in Zig
 with modern tooling.
 
@@ -102,7 +105,8 @@ GitHub Actions (`.github/workflows/`):
     the reference C libzmq on Linux and macOS (stable builds), plus `-Ddraft=true` on Linux;
   - pyzmq's test suite and czmq's selftests against zlibzmq on Linux and macOS (stable builds);
   - ThreadSanitizer runs, and the unit and conformance tests under Valgrind memcheck (Linux);
-  - line coverage of `src/` with kcov (Linux), shown in the job summary and uploaded as an artifact;
+  - line coverage of `src/` with kcov (Linux), shown in the job summary, uploaded as an artifact
+    and, on `main`, published to the `badges` branch for the README badge;
   - cross-compiles for x86_64/aarch64 Linux and macOS.
 - **`release.yml`** runs on a `v*` tag that matches `build.zig.zon`'s version. It runs
   CI, then publishes a GitHub pre-release with prebuilt `libzmq` archives (lib +

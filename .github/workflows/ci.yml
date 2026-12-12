@@ -194,11 +194,44 @@ jobs:
       - name: Conformance tests under kcov
         run: zig build conformance -Dcoverage=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
       - name: Coverage summary
-        run: python3 .github/scripts/coverage-summary.py zig-out/coverage/kcov-merged/coverage.json >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          mkdir badge
+          python3 .github/scripts/coverage-summary.py zig-out/coverage/kcov-merged/coverage.json \
+            --badge badge/coverage.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report
           path: zig-out/coverage/kcov-merged
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-badge
+          path: badge/coverage.json
+
+  # Publishes the README's coverage badge: a shields.io endpoint file, the
+  # only commit on the `badges` branch. The one job here that can write.
+  coverage-badge:
+    needs: coverage
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-badge
+          path: badge
+      - name: Push to the badges branch
+        working-directory: badge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q -b badges
+          git add coverage.json
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -m "Coverage badge for $GITHUB_SHA"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" badges
 
   cross:
     name: cross-compile

@@ -15,6 +15,10 @@ env:
 jobs:
   ci:
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
+    # A ceiling for the called workflow, whose jobs are read-only except
+    # coverage-badge (which only runs on pushes to main, not on tags).
+    permissions:
+      contents: write
 
   release:
     needs: ci

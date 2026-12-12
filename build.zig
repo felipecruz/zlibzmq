@@ -157,9 +157,13 @@ const conformance_tests_no_tsan_macos = [_][]const u8{
     "test_hwm_pubsub",
 };
 
-/// Skipped under -Dvalgrind=true and -Dcoverage=true: too slow there for
-/// upstream's 60 s alarm.
+/// Skipped under -Dvalgrind=true and -Dcoverage=true: test_many_sockets is
+/// too slow there for upstream's 60 s alarm, and test_hwm_pubsub's blocking
+/// case needs the sender to get far ahead of the receiver's thread (see
+/// conformance_tests_no_tsan_macos), which Valgrind's one-thread-at-a-time
+/// scheduling doesn't reliably allow.
 const conformance_tests_too_slow_instrumented = [_][]const u8{
+    "test_hwm_pubsub",
     "test_many_sockets",
 };
 
@@ -392,8 +396,16 @@ const TestRunner = union(enum) {
                 "--errors-for-leak-kinds=definite,indirect",
             }),
             .kcov => |mkdir| kcov: {
-                const kcov = b.addSystemCommand(&.{"kcov"});
-                kcov.addPrefixedDirectoryArg("--include-path=", b.path("src"));
+                // kcov leaves kcov-merged empty when given relative paths,
+                // and Zig passes them relative to the run's cwd.
+                const kcov = b.addSystemCommand(&.{
+                    "sh",
+                    "-c",
+                    \\exec kcov --include-path="$(cd "$1" && pwd)" "$(cd "$2" && pwd)" "$3"
+                    ,
+                    "kcov",
+                });
+                kcov.addDirectoryArg(b.path("src"));
                 kcov.addDirectoryArg(coverage_dir);
                 kcov.step.dependOn(mkdir);
                 break :kcov kcov;

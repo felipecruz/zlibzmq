@@ -193,15 +193,22 @@ jobs:
         run: zig build test -Dcoverage=true
       - name: Conformance tests under kcov
         run: zig build conformance -Dcoverage=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
+      # kcov's automatic kcov-merged comes out empty on the x86_64 runners, so
+      # merge the per-binary reports (the hashed directories) explicitly.
+      - name: Merge coverage
+        run: |
+          ls -la zig-out/coverage
+          kcov --merge "$PWD/coverage" "$PWD"/zig-out/coverage/*.*/
+          find coverage -maxdepth 2 -name coverage.json
       - name: Coverage summary
         run: |
           mkdir badge
-          python3 .github/scripts/coverage-summary.py zig-out/coverage/kcov-merged/coverage.json \
+          python3 .github/scripts/coverage-summary.py coverage/kcov-merged/coverage.json \
             --badge badge/coverage.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report
-          path: zig-out/coverage/kcov-merged
+          path: coverage/kcov-merged
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-badge

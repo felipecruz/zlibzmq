@@ -12,7 +12,11 @@ pub fn bytes(buf: []u8) void {
             var filled: usize = 0;
             while (filled < buf.len) {
                 const n = sys.getrandom(buf[filled..].ptr, buf.len - filled, 0);
-                if (n < 0) continue; // EINTR
+                if (n < 0) switch (std.c.errno(n)) {
+                    .INTR => continue,
+                    // No secure fallback; spinning or continuing would be worse.
+                    else => |e| std.debug.panic("getrandom: {t}", .{e}),
+                };
                 filled += @intCast(n);
             }
         },

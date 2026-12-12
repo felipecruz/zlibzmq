@@ -23,6 +23,12 @@ const Msg = msg_mod.Msg;
 const Flags = msg_mod.Flags;
 const Metadata = @import("../core/metadata.zig");
 pub const NullMechanism = @import("null_mechanism.zig").NullMechanism;
+const plain = @import("plain_mechanism.zig");
+pub const PlainClient = plain.PlainClient;
+pub const PlainServer = plain.PlainServer;
+const curve = @import("curve_mechanism.zig");
+pub const CurveClient = curve.CurveClient;
+pub const CurveServer = curve.CurveServer;
 
 pub const Property = Metadata.Property;
 
@@ -45,6 +51,16 @@ pub const Config = struct {
     zap_enforce_domain: bool = false,
     /// ZMQ_PLAIN_SERVER / ZMQ_CURVE_SERVER (unused by NULL).
     as_server: bool = false,
+    /// ZMQ_PLAIN_USERNAME / ZMQ_PLAIN_PASSWORD (PLAIN client; at most 255
+    /// bytes each).
+    plain_username: []const u8 = "",
+    plain_password: []const u8 = "",
+    /// ZMQ_CURVE_PUBLICKEY / SECRETKEY / SERVERKEY (binary).
+    curve_public_key: [32]u8 = @splat(0),
+    curve_secret_key: [32]u8 = @splat(0),
+    curve_server_key: [32]u8 = @splat(0),
+    /// ZMTP 3.0 peer: CURVE encrypts subscriptions in the old 0/1 form.
+    downgrade_sub: bool = false,
     /// ZMQ_METADATA "X-..." application properties. Names must be at most
     /// 255 bytes. Like libzmq's std::map they are sent sorted by name, and
     /// for duplicate names the first one wins.
@@ -102,8 +118,9 @@ pub const Host = struct {
     }
 };
 
-/// Mechanism kinds; Phase 5 adds plain and curve.
-pub const Kind = enum { null };
+/// Mechanism kinds: the engine picks one from the negotiated mechanism
+/// name and ZMQ_*_SERVER.
+pub const Kind = enum { null, plain_client, plain_server, curve_client, curve_server };
 
 /// The engine-facing mechanism. Each variant embeds a `Base` named `base`
 /// and implements the handshake methods dispatched below.
@@ -112,11 +129,19 @@ pub const Mechanism = struct {
 
     pub const Variant = union(Kind) {
         null: NullMechanism,
+        plain_client: PlainClient,
+        plain_server: PlainServer,
+        curve_client: CurveClient,
+        curve_server: CurveServer,
     };
 
     pub fn init(allocator: std.mem.Allocator, kind: Kind, config: Config, host: Host) err.Error!Mechanism {
         return switch (kind) {
             .null => .{ .variant = .{ .null = try NullMechanism.init(allocator, config, host) } },
+            .plain_client => .{ .variant = .{ .plain_client = try PlainClient.init(allocator, config, host) } },
+            .plain_server => .{ .variant = .{ .plain_server = try PlainServer.init(allocator, config, host) } },
+            .curve_client => .{ .variant = .{ .curve_client = try CurveClient.init(allocator, config, host) } },
+            .curve_server => .{ .variant = .{ .curve_server = try CurveServer.init(allocator, config, host) } },
         };
     }
 
@@ -143,14 +168,16 @@ pub const Mechanism = struct {
         }
     }
 
-    /// Encrypts an outgoing message after the handshake (no-op for NULL).
+    /// Encrypts an outgoing message after the handshake (CURVE; a no-op
+    /// for NULL and PLAIN).
     pub fn encode(self: *Mechanism, m: *Msg) err.Error!void {
         switch (self.variant) {
             inline else => |*v| return v.encode(m),
         }
     }
 
-    /// Decrypts an incoming message after the handshake (no-op for NULL).
+    /// Decrypts an incoming message after the handshake (CURVE; a no-op
+    /// for NULL and PLAIN).
     pub fn decode(self: *Mechanism, m: *Msg) err.Error!void {
         switch (self.variant) {
             inline else => |*v| return v.decode(m),
@@ -211,6 +238,8 @@ pub const Mechanism = struct {
     }
 };
 
+pub const error_command_name = "\x05ERROR";
+
 pub const property_socket_type = "Socket-Type";
 pub const property_identity = "Identity";
 pub const property_user_id = "User-Id";
@@ -241,6 +270,8 @@ pub const Base = struct {
         var cfg = config;
         cfg.routing_id = a.dupe(u8, config.routing_id) catch return error.NoMem;
         cfg.zap_domain = a.dupe(u8, config.zap_domain) catch return error.NoMem;
+        cfg.plain_username = a.dupe(u8, config.plain_username) catch return error.NoMem;
+        cfg.plain_password = a.dupe(u8, config.plain_password) catch return error.NoMem;
 
         // std::map in libzmq: sorted by name, first insertion wins.
         var meta: std.ArrayList(Property) = .empty;
@@ -259,6 +290,8 @@ pub const Base = struct {
     }
 
     pub fn deinit(self: *Base) void {
+        std.crypto.secureZero(u8, &self.config.curve_secret_key);
+        std.crypto.secureZero(u8, @constCast(self.config.plain_password));
         self.arena.deinit();
     }
 
@@ -468,6 +501,19 @@ pub const Base = struct {
         }
     }
 
+    /// ERROR command: a `prefix_len`-byte name ("\x05ERROR", or PLAIN's
+    /// "^RROR"), reason length (1 byte), reason. A truncated one is a
+    /// protocol error; the reason is reported through `handleErrorReason`.
+    pub fn processErrorCommand(self: *const Base, data: []const u8, prefix_len: usize) err.Error!void {
+        const fixed_prefix_size = prefix_len + 1;
+        if (data.len < fixed_prefix_size)
+            return self.protocolError(c.ZMQ_PROTOCOL_ERROR_ZMTP_MALFORMED_COMMAND_ERROR);
+        const reason_len: usize = data[prefix_len];
+        if (reason_len > data.len - fixed_prefix_size)
+            return self.protocolError(c.ZMQ_PROTOCOL_ERROR_ZMTP_MALFORMED_COMMAND_ERROR);
+        self.handleErrorReason(data[fixed_prefix_size..][0..reason_len]);
+    }
+
     /// Peer metadata attached to received messages: `extra` (the engine's
     /// own properties, e.g. "Peer-Address"), then ZAP, then ZMTP properties;
     /// the first occurrence of a name wins, as with libzmq's map inserts.
@@ -593,5 +639,7 @@ test "build metadata precedence" {
 
 test {
     _ = NullMechanism;
+    _ = plain;
+    _ = curve;
     _ = @import("zap_client.zig");
 }

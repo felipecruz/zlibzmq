@@ -169,6 +169,7 @@ pub const StreamEngine = struct {
         if (self.encoder) |*e| e.deinit();
         if (self.decoder) |*d| d.deinit();
         if (self.mechanism) |*m| m.deinit();
+        self.options.wipeSecrets();
         self.allocator.free(self.endpoint.local);
         self.allocator.free(self.endpoint.remote);
         self.allocator.free(self.peer_address);
@@ -944,15 +945,26 @@ pub const StreamEngine = struct {
             self.fail(.protocol);
             return false;
         }
-        _ = downgrade_sub; // used by CURVE (Phase 5)
         const o = &self.options;
-        self.mechanism = zmtp.Mechanism.init(self.allocator, .null, .{
+        const kind: zmtp.MechanismKind = switch (o.mechanism) {
+            c.ZMQ_NULL => .null,
+            c.ZMQ_PLAIN => if (o.as_server) .plain_server else .plain_client,
+            c.ZMQ_CURVE => if (o.as_server) .curve_server else .curve_client,
+            else => unreachable, // options only select mechanisms we build
+        };
+        self.mechanism = zmtp.Mechanism.init(self.allocator, kind, .{
             .socket_type = o.type,
             .routing_id = o.routingId(),
             .recv_routing_id = o.recv_routing_id,
             .zap_domain = o.zapDomain(),
             .zap_enforce_domain = o.zap_enforce_domain,
             .as_server = o.as_server,
+            .plain_username = o.plainUsername(),
+            .plain_password = o.plainPassword(),
+            .curve_public_key = o.curve_public_key,
+            .curve_secret_key = o.curve_secret_key,
+            .curve_server_key = o.curve_server_key,
+            .downgrade_sub = downgrade_sub,
         }, self.host()) catch @panic("out of memory");
         self.next_msg = .next_handshake_command;
         self.process_msg = .process_handshake_command;

@@ -10,6 +10,7 @@ const std = @import("std");
 const c = @import("zmq_h");
 const err = @import("../core/err.zig");
 const TcpAddressMask = @import("../net/tcp_address.zig").TcpAddressMask;
+const z85 = @import("../core/z85.zig");
 
 /// ZMQ_TCP_ACCEPT_FILTER entries kept (libzmq: unbounded). Options are
 /// copied by value, so the list is a fixed array.
@@ -69,9 +70,17 @@ pub const Options = struct {
     multicast_hops: i32 = 1,
     multicast_maxtpdu: i32 = 1500,
     multicast_loop: bool = true,
-    /// Security mechanism (only ZMQ_NULL until Phase 5).
+    /// Security mechanism: ZMQ_NULL, ZMQ_PLAIN or ZMQ_CURVE.
     mechanism: i32 = c.ZMQ_NULL,
     as_server: bool = false,
+    plain_username: [255]u8 = undefined,
+    plain_username_size: u8 = 0,
+    plain_password: [255]u8 = undefined,
+    plain_password_size: u8 = 0,
+    /// CURVE keys (binary); zero until set, as in libzmq.
+    curve_public_key: [32]u8 = @splat(0),
+    curve_secret_key: [32]u8 = @splat(0),
+    curve_server_key: [32]u8 = @splat(0),
     /// Max time for the ZMTP handshake, in ms (0 = no limit).
     handshake_ivl: i32 = 30000,
     /// Heartbeat TTL sent in PINGs, in deciseconds.
@@ -99,6 +108,20 @@ pub const Options = struct {
 
     pub fn zapDomain(self: *const Options) []const u8 {
         return self.zap_domain[0..self.zap_domain_size];
+    }
+
+    pub fn plainUsername(self: *const Options) []const u8 {
+        return self.plain_username[0..self.plain_username_size];
+    }
+
+    pub fn plainPassword(self: *const Options) []const u8 {
+        return self.plain_password[0..self.plain_password_size];
+    }
+
+    /// Zeroes the CURVE secret key and PLAIN password of a discarded copy.
+    pub fn wipeSecrets(self: *Options) void {
+        std.crypto.secureZero(u8, &self.curve_secret_key);
+        std.crypto.secureZero(u8, &self.plain_password);
     }
 
     pub fn boundDevice(self: *const Options) []const u8 {
@@ -168,6 +191,22 @@ pub const Options = struct {
             c.ZMQ_MULTICAST_MAXTPDU => self.multicast_maxtpdu = try positive(int),
             c.ZMQ_MULTICAST_LOOP => self.multicast_loop = (int orelse return error.Inval) != 0,
             c.ZMQ_HANDSHAKE_IVL => self.handshake_ivl = try nonNegative(int),
+            c.ZMQ_PLAIN_SERVER => {
+                self.as_server = try boolInt(int) != 0;
+                self.mechanism = if (self.as_server) c.ZMQ_PLAIN else c.ZMQ_NULL;
+            },
+            c.ZMQ_PLAIN_USERNAME => try self.setPlainCredential(optval, &self.plain_username, &self.plain_username_size),
+            c.ZMQ_CURVE_SERVER => {
+                self.as_server = try boolInt(int) != 0;
+                self.mechanism = if (self.as_server) c.ZMQ_CURVE else c.ZMQ_NULL;
+            },
+            c.ZMQ_CURVE_PUBLICKEY => try self.setCurveKey(optval, &self.curve_public_key),
+            c.ZMQ_CURVE_SECRETKEY => try self.setCurveKey(optval, &self.curve_secret_key),
+            c.ZMQ_CURVE_SERVERKEY => {
+                try self.setCurveKey(optval, &self.curve_server_key);
+                self.as_server = false;
+            },
+            c.ZMQ_PLAIN_PASSWORD => try self.setPlainCredential(optval, &self.plain_password, &self.plain_password_size),
             c.ZMQ_HEARTBEAT_IVL => self.heartbeat_interval = try nonNegative(int),
             c.ZMQ_HEARTBEAT_TTL => {
                 // Milliseconds in, deciseconds on the wire.
@@ -207,6 +246,38 @@ pub const Options = struct {
         }
     }
 
+    /// ZMQ_PLAIN_USERNAME / ZMQ_PLAIN_PASSWORD: a value makes the socket a
+    /// PLAIN client; an empty one (libzmq: NULL with length 0) goes back to
+    /// NULL. The C API maps both NULL and a zero length to an empty slice.
+    fn setPlainCredential(self: *Options, optval: []const u8, buf: *[255]u8, size: *u8) err.Error!void {
+        if (optval.len == 0) {
+            self.mechanism = c.ZMQ_NULL;
+            return;
+        }
+        if (optval.len > buf.len) return error.Inval;
+        @memcpy(buf[0..optval.len], optval);
+        size.* = @intCast(optval.len);
+        self.as_server = false;
+        self.mechanism = c.ZMQ_PLAIN;
+    }
+
+    /// A CURVE key as 32 bytes, or Z85 text (40 characters, optionally
+    /// NUL-terminated). Any key selects CURVE.
+    fn setCurveKey(self: *Options, optval: []const u8, dest: *[32]u8) err.Error!void {
+        switch (optval.len) {
+            32 => dest.* = optval[0..32].*,
+            40, 41 => {
+                const text = if (optval.len == 41) std.mem.sliceTo(optval, 0) else optval;
+                var key: [32]u8 = undefined;
+                if (text.len != 40) return error.Inval;
+                _ = z85.decode(&key, text) catch return error.Inval;
+                dest.* = key;
+            },
+            else => return error.Inval,
+        }
+        self.mechanism = c.ZMQ_CURVE;
+    }
+
     pub fn getsockopt(self: *const Options, option: c_int, optval: []u8, optvallen: *usize) err.Error!void {
         switch (option) {
             c.ZMQ_SNDHWM => return putInt(optval, optvallen, self.sndhwm),
@@ -244,6 +315,12 @@ pub const Options = struct {
             c.ZMQ_MULTICAST_LOOP => return putInt(optval, optvallen, @intFromBool(self.multicast_loop)),
             c.ZMQ_MECHANISM => return putInt(optval, optvallen, self.mechanism),
             c.ZMQ_PLAIN_SERVER => return putInt(optval, optvallen, @intFromBool(self.as_server and self.mechanism == c.ZMQ_PLAIN)),
+            c.ZMQ_PLAIN_USERNAME => return putString(optval, optvallen, self.plainUsername()),
+            c.ZMQ_CURVE_SERVER => return putInt(optval, optvallen, @intFromBool(self.as_server and self.mechanism == c.ZMQ_CURVE)),
+            c.ZMQ_CURVE_PUBLICKEY => return putCurveKey(optval, optvallen, &self.curve_public_key),
+            c.ZMQ_CURVE_SECRETKEY => return putCurveKey(optval, optvallen, &self.curve_secret_key),
+            c.ZMQ_CURVE_SERVERKEY => return putCurveKey(optval, optvallen, &self.curve_server_key),
+            c.ZMQ_PLAIN_PASSWORD => return putString(optval, optvallen, self.plainPassword()),
             c.ZMQ_HANDSHAKE_IVL => return putInt(optval, optvallen, self.handshake_ivl),
             c.ZMQ_HEARTBEAT_IVL => return putInt(optval, optvallen, self.heartbeat_interval),
             c.ZMQ_HEARTBEAT_TTL => return putInt(optval, optvallen, @as(i32, self.heartbeat_ttl) * 100),
@@ -282,6 +359,19 @@ fn boolInt(v: ?i32) err.Error!i32 {
     const x = v orelse return error.Inval;
     if (x != 0 and x != 1) return error.Inval;
     return x;
+}
+
+/// CURVE keys: a 32-byte buffer gets the binary key, a 41-byte one the
+/// NUL-terminated Z85 text; any other size is EINVAL.
+fn putCurveKey(optval: []u8, optvallen: *usize, key: *const [32]u8) err.Error!void {
+    switch (optvallen.*) {
+        32 => @memcpy(optval[0..32], key),
+        41 => {
+            _ = z85.encode(optval[0..40], key) catch unreachable;
+            optval[40] = 0;
+        },
+        else => return error.Inval,
+    }
 }
 
 /// Integer options require an exact `int`-sized buffer, as in libzmq.

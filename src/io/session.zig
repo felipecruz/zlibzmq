@@ -352,6 +352,17 @@ pub const Session = struct {
             }
         }
 
+        // A ZAP reply to the dead connection's request must not reach the
+        // next handshake: on a new engine with no mechanism yet it would
+        // crash, and a later handshake would take it as its own reply (the
+        // request id is always "1"). libzmq keeps the pipe; we let the next
+        // handshake open a new one.
+        if (self.zap_pipe) |p| {
+            p.terminate(false);
+            self.terminating_pipes.append(self.allocator(), p) catch @panic("out of memory");
+            self.zap_pipe = null;
+        }
+
         self.reset();
 
         if (self.options().reconnect_ivl > 0) {

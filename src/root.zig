@@ -8,6 +8,7 @@ pub const build_options = @import("build_options");
 pub const err = @import("core/err.zig");
 pub const clock = @import("core/clock.zig");
 pub const z85 = @import("core/z85.zig");
+pub const curve = @import("zmtp/curve_mechanism.zig");
 pub const sync = @import("os/sync.zig");
 pub const thread = @import("os/thread.zig");
 pub const yqueue = @import("core/yqueue.zig");

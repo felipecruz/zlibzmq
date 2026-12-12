@@ -5,7 +5,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 
-const supported = [_][]const u8{"ipc"};
+const supported = [_][]const u8{ "ipc", "curve" };
 
 pub fn has(capability: []const u8) bool {
     if (build_options.draft and std.mem.eql(u8, capability, "draft")) return true;

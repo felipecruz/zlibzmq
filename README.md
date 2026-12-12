@@ -1,5 +1,8 @@
 # zlibzmq
 
+[![CI](https://github.com/felipecruz/zlibzmq/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/felipecruz/zlibzmq/actions/workflows/ci.yml)
+[![coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/felipecruz/zlibzmq/badges/coverage.json)](https://github.com/felipecruz/zlibzmq/actions/workflows/ci.yml)
+
 A drop-in replacement for [libzmq](https://github.com/zeromq/libzmq), written in Zig
 with modern tooling.
 
@@ -32,12 +35,13 @@ with modern tooling.
 
 ## Status
 
-Phases 0–4 of 8 are done. The inproc, TCP and IPC transports work, speaking ZMTP 1.0 to
-3.1 with the NULL security mechanism (and ZAP), with the PAIR, DEALER, ROUTER, REQ, REP, PUSH,
+Phases 0–5 of 8 are done. The inproc, TCP and IPC transports work, speaking ZMTP 1.0 to 3.1 with the
+NULL, PLAIN and CURVE security mechanisms (and ZAP), with the PAIR, DEALER, ROUTER, REQ, REP, PUSH,
 PULL, PUB, SUB, XPUB, XSUB and STREAM socket types, plus `zmq_poll`, `zmq_poller`, `zmq_timers`,
-`zmq_proxy` and the socket monitor. 88 of libzmq's own tests pass against it, and every
-socket pair interoperates over TCP and IPC with the reference C libzmq in both directions. PLAIN and CURVE
-security, and the draft socket types, are not implemented yet. See [PLAN.md](PLAN.md#9-status)
+`zmq_proxy` and the socket monitor. 91 of libzmq's own tests pass against it, and every
+socket pair and security mechanism interoperates over TCP and IPC with the reference C libzmq in both
+directions. CURVE uses Zig's standard library crypto, so there is no libsodium dependency. The draft
+socket types are not implemented yet. See [PLAN.md](PLAN.md#9-status)
 for details and the list of conformance tests that pass.
 
 ### Compatibility
@@ -51,13 +55,13 @@ for details and the list of conformance tests that pass.
 | ThreadSanitizer | ✅ | ✅ | — |
 | Wire interop with C libzmq | ✅ 4.3.5 (Ubuntu package) | ✅ 4.3.5 (Homebrew) | — |
 | pyzmq 27.3 test suite | ✅ | ✅ | — |
-| czmq selftests (27 of 30; the rest need PLAIN or SOCKS5) | ✅ | ✅ | — |
+| czmq selftests (29 of 30; `zsock` needs SOCKS5) | ✅ | ✅ | — |
 
 | Feature | Status |
 |---|---|
 | Transports | ✅ `inproc`, `tcp` (IPv4/IPv6), `ipc` · ❌ `pgm`, `epgm`, `tipc`, `vmci`, `udp`, `ws` |
 | ZMTP | ✅ 1.0, 2.0, 3.0, 3.1 |
-| Security | ✅ NULL + ZAP · ❌ PLAIN, CURVE (Phase 5) |
+| Security | ✅ NULL, PLAIN, CURVE + ZAP · ❌ GSSAPI (out of scope) |
 | Socket types | ✅ PAIR, REQ, REP, DEALER, ROUTER, PUB, SUB, XPUB, XSUB, PUSH, PULL, STREAM · ❌ draft types (Phase 6) |
 | Zig | 0.17.0 |
 
@@ -73,9 +77,12 @@ zig build                       # zig-out/lib/libzmq.{a,dylib,so}, zig-out/inclu
 zig build -Ddraft=true          # also export the draft API
 zig build test                  # Zig unit tests
 zig build conformance           # upstream libzmq tests expected to pass
+                                #   (-Dlibsodium=true adds test_security_curve, which needs libsodium)
 zig build ct -Dct=test_hwm      # build and run any single upstream test
 zig build lint                  # formatting (fix with: zig fmt src build.zig)
 zig build test -Dtsan=true      # any step above can run under ThreadSanitizer
+zig build test conformance -Dvalgrind=true   # ... or Valgrind memcheck (Linux; errors and leaks fail)
+zig build test conformance -Dcoverage=true   # ... or kcov (Linux): report in zig-out/coverage/kcov-merged
 zig build example-reqrep        # C example linked through the ABI
 zig build interop               # wire interop matrix against a reference C libzmq
                                 #   (-Dref-libzmq=<prefix>; default Homebrew on macOS, pkg-config elsewhere)
@@ -93,11 +100,13 @@ zig build -Dtarget=x86_64-linux-gnu   # cross-compile
 GitHub Actions (`.github/workflows/`):
 
 - **`ci.yml`** runs on pushes to `main` and on PRs:
-  - lint;
+  - lint, plus a [zizmor](https://docs.zizmor.sh) audit of the workflows;
   - build, unit tests, upstream conformance, fuzz tests, the C example and interop with
     the reference C libzmq on Linux and macOS (stable builds), plus `-Ddraft=true` on Linux;
   - pyzmq's test suite and czmq's selftests against zlibzmq on Linux and macOS (stable builds);
-  - ThreadSanitizer runs;
+  - ThreadSanitizer runs, and the unit and conformance tests under Valgrind memcheck (Linux);
+  - line coverage of `src/` with kcov (Linux), shown in the job summary, uploaded as an artifact
+    and, on `main`, published to the `badges` branch for the README badge;
   - cross-compiles for x86_64/aarch64 Linux and macOS.
 - **`release.yml`** runs on a `v*` tag that matches `build.zig.zon`'s version. It runs
   CI, then publishes a GitHub pre-release with prebuilt `libzmq` archives (lib +

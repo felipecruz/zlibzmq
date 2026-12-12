@@ -59,6 +59,8 @@ const conformance_tests = [_][]const u8{
     "test_security_gssapi",
     "test_security_no_zap_handler",
     "test_security_null",
+    "test_security_plain",
+    "test_security_zap",
     "test_setsockopt",
     "test_shutdown_stress",
     "test_socket_null",
@@ -117,14 +119,22 @@ const conformance_tests_draft_only = [_][]const u8{
 /// engine they replay a corpus (see fuzz/corpus.c). The CURVE and WS
 /// fuzzers wait for Phase 5 and 6.
 const fuzz_tests = [_][]const u8{
+    "test_bind_curve_fuzzer",
     "test_bind_fuzzer",
     "test_bind_null_fuzzer",
     "test_bind_stream_fuzzer",
+    "test_connect_curve_fuzzer",
     "test_connect_fuzzer",
     "test_connect_null_fuzzer",
     "test_connect_stream_fuzzer",
     "test_socket_options_fuzzer",
     "test_z85_decode_fuzzer",
+};
+
+/// White-box tests that build their own CURVE commands with libsodium and
+/// libzmq internals (conformance/sodium_shim.cpp); run with -Dlibsodium.
+const conformance_tests_libsodium = [_][]const u8{
+    "test_security_curve",
 };
 
 /// Linux only: abstract-namespace IPC (upstream marks it XFAIL elsewhere).
@@ -147,13 +157,34 @@ const conformance_tests_no_tsan_macos = [_][]const u8{
     "test_hwm_pubsub",
 };
 
+/// Skipped under -Dvalgrind=true and -Dcoverage=true: test_many_sockets is
+/// too slow there for upstream's 60 s alarm, and test_hwm_pubsub's blocking
+/// case needs the sender to get far ahead of the receiver's thread (see
+/// conformance_tests_no_tsan_macos), which Valgrind's one-thread-at-a-time
+/// scheduling doesn't reliably allow.
+const conformance_tests_too_slow_instrumented = [_][]const u8{
+    "test_hwm_pubsub",
+    "test_many_sockets",
+};
+
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    const native_target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
     const draft = b.option(bool, "draft", "Export draft APIs (ZMQ_BUILD_DRAFT_API)") orelse false;
     const libzmq_dir = b.option([]const u8, "libzmq", "Path to the reference libzmq checkout") orelse "../libzmq";
+    const libsodium = b.option(bool, "libsodium", "Also run upstream tests that need libsodium (test_security_curve)") orelse false;
     const tsan = b.option(bool, "tsan", "Build with ThreadSanitizer (library, unit tests and conformance tests)") orelse false;
+    const valgrind = b.option(bool, "valgrind", "Run unit and conformance tests under Valgrind memcheck (Linux)") orelse false;
+    const coverage = b.option(bool, "coverage", "Run unit and conformance tests under kcov; report in zig-out/coverage (Linux)") orelse false;
+    const runner: TestRunner = if (valgrind) .valgrind else if (coverage) .{ .kcov = coverageDir(b) } else .native;
+    // Valgrind can't decode every native instruction (e.g. aarch64 pointer
+    // authentication, AVX-512), so those builds target the baseline CPU.
+    const target = if (valgrind) b.resolveTargetQuery(q: {
+        var query = native_target.query;
+        query.cpu_model = .baseline;
+        break :q query;
+    }) else native_target;
     const single_test = b.option([]const u8, "ct", "Build and run a single upstream conformance test, e.g. -Dct=test_pair_inproc");
 
     switch (target.result.os.tag) {
@@ -216,20 +247,24 @@ pub fn build(b: *std.Build) void {
 
     // Zig unit tests.
     const test_step = b.step("test", "Run Zig unit tests");
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = core })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = c_api })).step);
+    for ([_]*std.Build.Module{ core, c_api }) |mod| {
+        const unit_tests = b.addTest(.{ .root_module = mod });
+        test_step.dependOn(&runner.run(b, unit_tests).step);
+    }
 
     // Upstream libzmq C++ tests linked against zlibzmq.
     const conformance_step = b.step("conformance", "Run upstream libzmq tests expected to pass");
-    var ct = Conformance{ .b = b, .target = target, .optimize = optimize, .lib = static_lib, .libzmq_dir = libzmq_dir, .draft = draft, .tsan = tsan, .scratch = b.tmpPath() };
+    var ct = Conformance{ .b = b, .target = target, .optimize = optimize, .lib = static_lib, .libzmq_dir = libzmq_dir, .draft = draft, .tsan = tsan, .runner = runner, .scratch = b.tmpPath() };
     for (conformance_tests) |name| {
         if (tsan and isOneOf(name, &conformance_tests_no_tsan)) continue;
+        if (runner != .native and isOneOf(name, &conformance_tests_too_slow_instrumented)) continue;
         if (tsan and target.result.os.tag == .macos and isOneOf(name, &conformance_tests_no_tsan_macos)) continue;
         conformance_step.dependOn(ct.run(name));
     }
     if (!draft) for (conformance_tests_stable_only) |name| conformance_step.dependOn(ct.run(name));
     if (draft) for (conformance_tests_draft_only) |name| conformance_step.dependOn(ct.run(name));
     if (target.result.os.tag == .linux) for (conformance_tests_linux_only) |name| conformance_step.dependOn(ct.run(name));
+    if (libsodium) for (conformance_tests_libsodium) |name| conformance_step.dependOn(ct.run(name));
     if (single_test) |name| {
         // A fresh chain, so `-Dct` runs only that test.
         var one = ct;
@@ -331,6 +366,56 @@ fn interopExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     return b.addExecutable(.{ .name = b.fmt("interop-{s}", .{impl}), .root_module = mod });
 }
 
+const coverage_dir: std.Build.LazyPath = .{ .relative = .{ .base = .install_prefix, .sub_path = "coverage" } };
+
+fn coverageDir(b: *std.Build) *std.Build.Step {
+    const mkdir = b.addSystemCommand(&.{ "mkdir", "-p" });
+    mkdir.addDirectoryArg(coverage_dir);
+    return &mkdir.step;
+}
+
+/// How unit and conformance test binaries are run.
+const TestRunner = union(enum) {
+    native,
+    /// Valgrind memcheck: invalid accesses, uses of uninitialised values and
+    /// definite or indirect leaks fail the run.
+    valgrind,
+    /// kcov, recording coverage of src/ into zig-out/coverage (made by this
+    /// step). kcov merges the runs into zig-out/coverage/kcov-merged.
+    kcov: *std.Build.Step,
+
+    fn run(self: TestRunner, b: *std.Build, artifact: *std.Build.Step.Compile) *std.Build.Step.Run {
+        const cmd = switch (self) {
+            .native => return b.addRunArtifact(artifact),
+            .valgrind => b.addSystemCommand(&.{
+                "valgrind",
+                "--quiet",
+                "--error-exitcode=99",
+                "--leak-check=full",
+                "--show-leak-kinds=definite,indirect",
+                "--errors-for-leak-kinds=definite,indirect",
+            }),
+            .kcov => |mkdir| kcov: {
+                // kcov leaves kcov-merged empty when given relative paths,
+                // and Zig passes them relative to the run's cwd.
+                const kcov = b.addSystemCommand(&.{
+                    "sh",
+                    "-c",
+                    \\exec kcov --include-path="$(cd "$1" && pwd)" "$(cd "$2" && pwd)" "$3"
+                    ,
+                    "kcov",
+                });
+                kcov.addDirectoryArg(b.path("src"));
+                kcov.addDirectoryArg(coverage_dir);
+                kcov.step.dependOn(mkdir);
+                break :kcov kcov;
+            },
+        };
+        cmd.addArtifactArg(artifact);
+        return cmd;
+    }
+};
+
 fn isOneOf(name: []const u8, names: []const []const u8) bool {
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
@@ -344,6 +429,7 @@ const Conformance = struct {
     libzmq_dir: []const u8,
     draft: bool,
     tsan: bool,
+    runner: TestRunner = .native,
     /// Working directory for test runs: upstream's make_random_ipc_endpoint
     /// leaves tmpXXXXXX/ipc directories behind in it. On macOS, -Dtsan=true
     /// binaries find the TSan runtime dylib through an rpath into the global
@@ -380,10 +466,22 @@ const Conformance = struct {
         const cxx_flags: []const []const u8 = &.{ "-std=c++11", "-Wno-deprecated-declarations" };
         mod.addCSourceFiles(.{
             .root = upstream.path(b, "tests"),
-            .files = &.{ "testutil.cpp", "testutil_unity.cpp", "testutil_security.cpp", "testutil_monitoring.cpp" },
+            .files = &.{ "testutil.cpp", "testutil_unity.cpp", "testutil_monitoring.cpp" },
             .flags = cxx_flags,
         });
+        // In draft builds socket_config_null_server reads its config pointer
+        // as an int, and test_security_zap passes it a key string: an
+        // unaligned read that UBSan traps on (harmless in libzmq's builds).
+        mod.addCSourceFile(.{
+            .file = upstream.path(b, "tests/testutil_security.cpp"),
+            .flags = &.{ "-std=c++11", "-Wno-deprecated-declarations", "-fno-sanitize=alignment" },
+        });
         mod.addCSourceFile(.{ .file = upstream.path(b, b.fmt("tests/{s}.cpp", .{name})), .flags = cxx_flags });
+        if (isOneOf(name, &conformance_tests_libsodium)) {
+            mod.addCSourceFile(.{ .file = b.path("conformance/sodium_shim.cpp"), .flags = cxx_flags });
+            // Found through pkg-config (Homebrew's or the distro's libsodium).
+            mod.linkSystemLibrary("sodium", .{});
+        }
         mod.linkLibrary(self.lib);
 
         return b.addExecutable(.{ .name = name, .root_module = mod });
@@ -391,7 +489,7 @@ const Conformance = struct {
 
     /// `cwd`: working directory for the run (scratch or a fuzz corpus shard).
     fn runExe(self: *Conformance, artifact: *std.Build.Step.Compile, label: []const u8, cwd: ?std.Build.LazyPath) *std.Build.Step {
-        const run_exe = self.b.addRunArtifact(artifact);
+        const run_exe = self.runner.run(self.b, artifact);
         run_exe.setName(label);
         run_exe.expectExitCode(0);
         // Always run: a cached pass would hide flaky tests.

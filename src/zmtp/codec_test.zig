@@ -437,7 +437,9 @@ test "maxmsgsize and malformed frames" {
         try testing.expect(try dec.decode("\x00\x00", &used));
         try testing.expectError(error.MsgSize, dec.decode("\x00\x01x", &used));
     }
-    {
+    // Under Valgrind the oversized mmap fails with EINVAL, which
+    // std.heap.PageAllocator treats as unreachable.
+    if (std.valgrind.runningOnValgrind() == 0) {
         // Sizes that do not fit in memory.
         var dec = try Decoder.init(gpa, .v2, 64, -1, false);
         defer dec.deinit();

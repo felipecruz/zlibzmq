@@ -27,10 +27,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
       - run: zig build lint
+      - name: Audit the workflows (zizmor)
+        env:
+          # Online audits: known-vulnerable and impostor actions.
+          GH_TOKEN: ${{ github.token }}
+        run: pipx run zizmor==1.33.1 --min-severity low --format github .github/workflows
 
   test:
     name: test (${{ matrix.os }}${{ matrix.draft && ', draft' || '' }})
@@ -50,8 +57,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: ${{ env.LIBZMQ_REPO }}
           ref: ${{ env.LIBZMQ_REF }}
           path: libzmq-ref
@@ -104,8 +114,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: ${{ env.LIBZMQ_REPO }}
           ref: ${{ env.LIBZMQ_REF }}
           path: libzmq-ref
@@ -130,6 +143,63 @@ jobs:
       - name: Conformance tests under ThreadSanitizer
         run: zig build conformance -Dtsan=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
 
+  valgrind:
+    name: valgrind (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ${{ env.LIBZMQ_REPO }}
+          ref: ${{ env.LIBZMQ_REF }}
+          path: libzmq-ref
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          cache-key: valgrind
+      - name: Install Valgrind and libsodium
+        run: .github/scripts/apt-install.sh valgrind libsodium-dev pkg-config
+      - name: Unit tests under Valgrind memcheck
+        run: zig build test -Dvalgrind=true
+      - name: Conformance tests under Valgrind memcheck
+        run: zig build conformance -Dvalgrind=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
+
+  coverage:
+    name: coverage (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ${{ env.LIBZMQ_REPO }}
+          ref: ${{ env.LIBZMQ_REF }}
+          path: libzmq-ref
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          cache-key: coverage
+      - name: Install kcov and libsodium
+        run: .github/scripts/apt-install.sh kcov libsodium-dev pkg-config
+      # Separate steps: under kcov's load together, timing-sensitive tests flake.
+      - name: Unit tests under kcov
+        run: zig build test -Dcoverage=true
+      - name: Conformance tests under kcov
+        run: zig build conformance -Dcoverage=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
+      - name: Coverage summary
+        run: python3 .github/scripts/coverage-summary.py zig-out/coverage/kcov-merged/coverage.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report
+          path: zig-out/coverage/kcov-merged
+
   cross:
     name: cross-compile
     runs-on: ubuntu-latest
@@ -140,6 +210,8 @@ jobs:
         target: [x86_64-linux-gnu, aarch64-linux-gnu, x86_64-macos, aarch64-macos]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}

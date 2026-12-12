@@ -78,6 +78,8 @@ zig build conformance           # upstream libzmq tests expected to pass
 zig build ct -Dct=test_hwm      # build and run any single upstream test
 zig build lint                  # formatting (fix with: zig fmt src build.zig)
 zig build test -Dtsan=true      # any step above can run under ThreadSanitizer
+zig build test conformance -Dvalgrind=true   # ... or Valgrind memcheck (Linux; errors and leaks fail)
+zig build test conformance -Dcoverage=true   # ... or kcov (Linux): report in zig-out/coverage/kcov-merged
 zig build example-reqrep        # C example linked through the ABI
 zig build interop               # wire interop matrix against a reference C libzmq
                                 #   (-Dref-libzmq=<prefix>; default Homebrew on macOS, pkg-config elsewhere)
@@ -95,11 +97,12 @@ zig build -Dtarget=x86_64-linux-gnu   # cross-compile
 GitHub Actions (`.github/workflows/`):
 
 - **`ci.yml`** runs on pushes to `main` and on PRs:
-  - lint;
+  - lint, plus a [zizmor](https://docs.zizmor.sh) audit of the workflows;
   - build, unit tests, upstream conformance, fuzz tests, the C example and interop with
     the reference C libzmq on Linux and macOS (stable builds), plus `-Ddraft=true` on Linux;
   - pyzmq's test suite and czmq's selftests against zlibzmq on Linux and macOS (stable builds);
-  - ThreadSanitizer runs;
+  - ThreadSanitizer runs, and the unit and conformance tests under Valgrind memcheck (Linux);
+  - line coverage of `src/` with kcov (Linux), shown in the job summary and uploaded as an artifact;
   - cross-compiles for x86_64/aarch64 Linux and macOS.
 - **`release.yml`** runs on a `v*` tag that matches `build.zig.zon`'s version. It runs
   CI, then publishes a GitHub pre-release with prebuilt `libzmq` archives (lib +

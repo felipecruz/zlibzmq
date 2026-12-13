@@ -2,3 +2,5 @@
 zig-out/
 # Claude Code agent worktrees
 .claude/worktrees/
+zig-pkg/
+examples/wss-browser/*.pem

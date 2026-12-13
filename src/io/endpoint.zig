@@ -29,4 +29,21 @@ pub const EndpointPair = struct {
     pub fn unconnectedConnect(endpoint: []const u8) EndpointPair {
         return .{ .remote = endpoint, .kind = .connect };
     }
+
+    /// A heap copy, for pipes and commands that outlive the original.
+    pub fn dupe(self: EndpointPair, allocator: std.mem.Allocator) error{OutOfMemory}!*EndpointPair {
+        const copy = try allocator.create(EndpointPair);
+        errdefer allocator.destroy(copy);
+        const local = try allocator.dupe(u8, self.local);
+        errdefer allocator.free(local);
+        copy.* = .{ .local = local, .remote = try allocator.dupe(u8, self.remote), .kind = self.kind };
+        return copy;
+    }
+
+    /// Frees a copy made by `dupe`.
+    pub fn destroy(self: *EndpointPair, allocator: std.mem.Allocator) void {
+        allocator.free(self.local);
+        allocator.free(self.remote);
+        allocator.destroy(self);
+    }
 };

@@ -6,6 +6,8 @@
 
 const std = @import("std");
 const Command = @import("command.zig").Command;
+const Msg = @import("../core/msg.zig").Msg;
+const EndpointPair = @import("../io/endpoint.zig").EndpointPair;
 const Ctx = @import("ctx.zig").Ctx;
 const Own = @import("own.zig").Own;
 const IoThread = @import("io_thread.zig").IoThread;
@@ -119,8 +121,16 @@ pub const Object = struct {
         self.send(&self.ctx.reaper.?.object, .reaped);
     }
 
-    pub fn sendInprocConnected(self: *Object, socket: *SocketBase, pipe: *Pipe, hwms: Pipe.Hwms) void {
-        self.send(&socket.own.object, .{ .inproc_connected = .{ .pipe = pipe, .hwms = hwms } });
+    pub fn sendInprocConnected(self: *Object, socket: *SocketBase, pipe: *Pipe, hwms: Pipe.Hwms, disconnect_msg: Msg) void {
+        self.send(&socket.own.object, .{ .inproc_connected = .{ .pipe = pipe, .hwms = hwms, .disconnect_msg = disconnect_msg } });
+    }
+
+    pub fn sendPipePeerStats(self: *Object, destination: *Pipe, queue_count: u64, socket: *SocketBase, endpoint: *EndpointPair) void {
+        self.send(&destination.object, .{ .pipe_peer_stats = .{ .queue_count = queue_count, .socket = socket, .endpoint = endpoint } });
+    }
+
+    pub fn sendPipeStatsPublish(self: *Object, socket: *SocketBase, outbound: u64, inbound: u64, endpoint: *EndpointPair) void {
+        self.send(&socket.own.object, .{ .pipe_stats_publish = .{ .outbound = outbound, .inbound = inbound, .endpoint = endpoint } });
     }
 
     pub fn sendDone(self: *Object) void {

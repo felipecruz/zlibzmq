@@ -1,0 +1,189 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZeroMQ over Secure WebSocket</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --text: #1d1d1b; --muted: #6b6b66;
+    --border: #deded8; --accent: #2f6fde; --ok: #1f8a4c; --bad: #c2362b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161615; --panel: #1f1f1d; --text: #ececea; --muted: #9a9a94;
+      --border: #33332f; --accent: #6a9cf5; --ok: #4cc283; --bad: #ef6b5f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 16px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.lead { margin: 0 0 24px; color: var(--muted); }
+  section {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px; margin-bottom: 16px;
+  }
+  label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input[type=text] {
+    flex: 1 1 280px; min-width: 0; padding: 8px 10px; font: inherit;
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+  }
+  button {
+    padding: 8px 14px; font: inherit; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--accent); background: var(--accent); color: #fff;
+  }
+  button.secondary { background: transparent; color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  .topics label {
+    display: inline-flex; gap: 6px; align-items: center; margin: 0 16px 0 0;
+    color: var(--text); font-size: 15px;
+  }
+  #status { font-size: 13px; color: var(--muted); margin-top: 10px; }
+  #status.ok { color: var(--ok); }
+  #status.bad { color: var(--bad); }
+  .latest { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+  .tile { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .tile .name { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .tile .value { font-size: 20px; font-variant-numeric: tabular-nums; margin-top: 2px; overflow-wrap: anywhere; }
+  ol#log {
+    list-style: none; margin: 0; padding: 0; max-height: 260px; overflow-y: auto;
+    font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  ol#log li { border-bottom: 1px solid var(--border); padding: 2px 0; overflow-wrap: anywhere; }
+  ol#log .topic { color: var(--accent); }
+  details { color: var(--muted); font-size: 14px; }
+  code { font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>ZeroMQ over Secure WebSocket</h1>
+  <p class="lead">A browser SUB socket (<code>zws.js</code>) talking to a zlibzmq XPUB
+    socket (<code>server.c</code>) over <code>wss://</code>.</p>
+
+  <section>
+    <label for="url">Server endpoint</label>
+    <div class="row">
+      <input id="url" type="text" value="wss://localhost:8443/updates" spellcheck="false">
+      <button id="connect">Connect</button>
+      <button id="disconnect" class="secondary" disabled>Disconnect</button>
+    </div>
+    <div id="status">Not connected.</div>
+  </section>
+
+  <section>
+    <label>Topics</label>
+    <div class="row topics">
+      <label><input type="checkbox" value="time" checked> time</label>
+      <label><input type="checkbox" value="counter" checked> counter</label>
+      <label><input type="checkbox" value="random"> random</label>
+    </div>
+  </section>
+
+  <section>
+    <label>Latest</label>
+    <div class="latest" id="latest"></div>
+  </section>
+
+  <section>
+    <label>Messages</label>
+    <ol id="log"></ol>
+  </section>
+
+  <details>
+    <summary>Certificate trouble?</summary>
+    <p>A browser only connects to a <code>wss://</code> server whose certificate it
+      trusts, and shows no prompt for WebSockets. With the self-signed certificate
+      from <code>gen-cert.sh</code>, open <a id="trust-link" href="https://localhost:8443/">https://localhost:8443/</a>
+      once and accept the warning (the page itself then fails to load: the server
+      only speaks WebSocket). A certificate from <code>mkcert</code> avoids this.</p>
+  </details>
+</main>
+
+<script src="zws.js"></script>
+<script>
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const topicBoxes = [...document.querySelectorAll(".topics input")];
+  let sub = null;
+
+  function setStatus(text, kind) {
+    $("status").textContent = text;
+    $("status").className = kind || "";
+  }
+
+  function setConnected(connected) {
+    $("connect").disabled = connected;
+    $("disconnect").disabled = !connected;
+    $("url").disabled = connected;
+  }
+
+  function showLatest(topic, value) {
+    let tile = document.querySelector(`.tile[data-topic="${CSS.escape(topic)}"]`);
+    if (!tile) {
+      tile = document.createElement("div");
+      tile.className = "tile";
+      tile.dataset.topic = topic;
+      tile.innerHTML = '<div class="name"></div><div class="value"></div>';
+      tile.querySelector(".name").textContent = topic;
+      $("latest").appendChild(tile);
+    }
+    tile.querySelector(".value").textContent = value;
+  }
+
+  function log(topic, value) {
+    const li = document.createElement("li");
+    const t = document.createElement("span");
+    t.className = "topic";
+    t.textContent = topic;
+    li.append(t, " " + value);
+    $("log").prepend(li);
+    while ($("log").children.length > 200) $("log").lastChild.remove();
+  }
+
+  $("connect").onclick = () => {
+    const url = $("url").value.trim();
+    try {
+      $("trust-link").href = "https://" + new URL(url).host + "/";
+    } catch (e) {
+      return setStatus("Invalid URL.", "bad");
+    }
+    setStatus("Connecting…");
+    setConnected(true);
+    sub = new Zws.Sub(url);
+    sub.onready = () => {
+      setStatus("Connected.", "ok");
+      topicBoxes.filter((b) => b.checked).forEach((b) => sub.subscribe(b.value));
+    };
+    sub.onmessage = ([topic, payload]) => {
+      const t = Zws.text(topic);
+      const v = payload ? Zws.text(payload) : "";
+      showLatest(t, v);
+      log(t, v);
+    };
+    sub.onclose = (reason) => {
+      setStatus(`Disconnected: ${reason}. A certificate the browser doesn't trust also ends here.`, "bad");
+      setConnected(false);
+      sub = null;
+    };
+  };
+
+  $("disconnect").onclick = () => sub && sub.close();
+
+  topicBoxes.forEach((box) => {
+    box.onchange = () => {
+      if (!sub || !sub.ready) return;
+      if (box.checked) sub.subscribe(box.value);
+      else sub.unsubscribe(box.value);
+    };
+  });
+</script>
+</body>
+</html>

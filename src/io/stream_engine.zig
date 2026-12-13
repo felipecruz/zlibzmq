@@ -7,6 +7,11 @@
 //!   for old peers, heartbeats (PING/PONG with TTL and timeout), and the
 //!   handshake timeout (ZMQ_HANDSHAKE_IVL).
 //! - Raw (ZMQ_STREAM): bytes in, bytes out, no framing.
+//! - WebSocket (ws://, libzmq's ws_engine_t): an HTTP upgrade instead of
+//!   the greeting (ws_handshake.zig), whose ZWS 2.0 subprotocol picks the
+//!   mechanism, then ZWS framing; ping, pong and close are WebSocket
+//!   control frames. wss:// adds TLS underneath (tls.zig, -Dwss=true):
+//!   its handshake comes first, then everything goes through it.
 //!
 //! The engine is not an actor: it lives in its session's io thread, which
 //! owns it, and is driven by fd and timer events from that thread's poller.
@@ -25,12 +30,19 @@ const Flags = msg_.Flags;
 const Metadata = @import("../core/metadata.zig");
 const IoThread = @import("../actor/io_thread.zig").IoThread;
 const Poller = @import("../poll/poller.zig");
-const Options = @import("../sock/options.zig").Options;
+const options_ = @import("../sock/options.zig");
+const Options = options_.Options;
 const SocketBase = @import("../sock/socket_base.zig").SocketBase;
 const net = @import("../net/net.zig");
 const zmtp = @import("../zmtp/zmtp.zig");
 const EndpointPair = @import("endpoint.zig").EndpointPair;
 const Session = @import("session.zig").Session;
+const ws_handshake = @import("ws_handshake.zig");
+const build_options = @import("build_options");
+const WssConfig = options_.WssConfig;
+/// TLS for wss://, compiled in with -Dwss=true only.
+const Tls = if (build_options.wss) @import("tls.zig").Tls else opaque {};
+const random = @import("../core/random.zig");
 
 const Fd = fd_.Fd;
 
@@ -107,8 +119,39 @@ pub const StreamEngine = struct {
     heartbeat_timeout: i32 = 0,
     pong_msg: Msg = .empty(),
     routing_id_msg: Msg = .empty(),
+    /// WebSocket state (kind == .ws).
+    ws: ?*WsState = null,
 
-    pub const Kind = enum { zmtp, raw };
+    pub const Kind = enum { zmtp, raw, ws };
+
+    const WsState = struct {
+        client: bool,
+        /// Client: the Host header and request path (owned).
+        host: []u8,
+        path: []u8,
+        /// Client: our Sec-WebSocket-Key.
+        key: [ws_handshake.key_len]u8 = undefined,
+        /// The peer's handshake head as it arrives; the bytes after it are
+        /// the first frames.
+        in: [ws_handshake.max_head]u8 = undefined,
+        in_len: usize = 0,
+        /// Our request or response.
+        out: [ws_handshake.max_head]u8 = undefined,
+        /// The peer's close frame, echoed back before closing.
+        close_msg: Msg = .empty(),
+        /// wss://: the socket's TLS options (owned by the socket), and the
+        /// connection's TLS once plugged.
+        tls_config: ?*const WssConfig = null,
+        tls: ?*Tls = null,
+    };
+
+    pub const WsConfig = struct {
+        client: bool,
+        host: []const u8 = "",
+        path: []const u8 = "/",
+        /// wss://: TLS with these options.
+        tls: ?*const WssConfig = null,
+    };
 
     const NextMsg = enum {
         routing_id_msg,
@@ -117,6 +160,10 @@ pub const StreamEngine = struct {
         pull_and_encode,
         produce_ping_message,
         produce_pong_message,
+        // WebSocket close: echo the peer's close frame, then close.
+        produce_close_message,
+        produce_no_msg_after_close,
+        close_connection_after_close,
     };
 
     const ProcessMsg = enum {
@@ -159,8 +206,30 @@ pub const StreamEngine = struct {
         return self;
     }
 
+    /// A ws:// engine; as `create` otherwise.
+    pub fn createWs(allocator: std.mem.Allocator, fd: Fd, options: *const Options, endpoint: EndpointPair, config: WsConfig) error{NoMem}!*StreamEngine {
+        const self = try create(allocator, fd, options, endpoint);
+        errdefer self.destroy();
+        const state = allocator.create(WsState) catch return error.NoMem;
+        errdefer allocator.destroy(state);
+        const host_copy = allocator.dupe(u8, config.host) catch return error.NoMem;
+        errdefer allocator.free(host_copy);
+        state.* = .{ .client = config.client, .host = host_copy, .path = allocator.dupe(u8, config.path) catch return error.NoMem, .tls_config = config.tls };
+        self.ws = state;
+        self.kind = .ws;
+        self.has_handshake_stage = true;
+        return self;
+    }
+
     fn destroy(self: *StreamEngine) void {
         std.debug.assert(!self.plugged);
+        if (self.ws) |st| {
+            if (build_options.wss) if (st.tls) |t| t.destroy(self.allocator);
+            st.close_msg.close() catch {};
+            self.allocator.free(st.host);
+            self.allocator.free(st.path);
+            self.allocator.destroy(st);
+        }
         if (self.s != fd_.retired) fd_.close(self.s);
         self.tx_msg.close() catch {};
         self.pong_msg.close() catch {};
@@ -195,6 +264,7 @@ pub const StreamEngine = struct {
         switch (self.kind) {
             .zmtp => self.plugZmtp(),
             .raw => self.plugRaw(),
+            .ws => self.plugWs(),
         }
     }
 
@@ -331,11 +401,22 @@ pub const StreamEngine = struct {
         }
 
         self.session.?.flush();
+        // wss://: records TLS already decrypted wait inside it, invisible to
+        // poll; take them now.
+        if (!self.input_stopped and self.insize == 0) {
+            if (build_options.wss) if (self.tls()) |t| if (t.pending()) return self.inEvent();
+        }
         return true;
     }
 
     fn outEvent(self: *StreamEngine) void {
         std.debug.assert(!self.io_error);
+
+        // wss://: the TLS handshake drives writability until it is done.
+        if (build_options.wss) if (self.ws) |st| if (st.tls) |t| if (!t.established) {
+            _ = self.tlsStep();
+            return;
+        };
 
         // Out of encoded bytes: encode more messages, up to a batch.
         if (self.outsize == 0) {
@@ -472,13 +553,30 @@ pub const StreamEngine = struct {
             .pull_and_encode => try self.pullAndEncode(msg),
             .produce_ping_message => try self.producePingMessage(msg),
             .produce_pong_message => try self.producePongMessage(msg),
+            .produce_close_message => {
+                msg.move(&self.ws.?.close_msg) catch unreachable;
+                self.next_msg = .produce_no_msg_after_close;
+            },
+            .produce_no_msg_after_close => {
+                // Let the close frame go out first.
+                self.next_msg = .close_connection_after_close;
+                return error.Again;
+            },
+            .close_connection_after_close => {
+                self.fail(.connection);
+                return error.ConnReset;
+            },
         }
     }
 
     fn processMsg(self: *StreamEngine, msg: *Msg) err.Error!void {
         switch (self.process_msg) {
             .process_routing_id_msg => try self.processRoutingIdMsg(msg),
-            .push_msg_to_session => try self.session.?.pushMsg(msg),
+            .push_msg_to_session => {
+                // Bare ZWS2.0 (no mechanism): control frames still need answers.
+                if (self.kind == .ws and (msg.isPing() or msg.isPong() or msg.isCloseCmd())) return self.wsProcessControl(msg);
+                try self.session.?.pushMsg(msg);
+            },
             .process_handshake_command => try self.processHandshakeCommand(msg),
             .write_credential => try self.writeCredential(msg),
             .decode_and_push => try self.decodeAndPush(msg),
@@ -596,7 +694,9 @@ pub const StreamEngine = struct {
     }
 
     fn decodeAndPush(self: *StreamEngine, msg: *Msg) err.Error!void {
-        try self.mechanism.?.decode(msg);
+        // WebSocket control frames bypass the mechanism.
+        const ws_control = self.kind == .ws and (msg.isPing() or msg.isPong() or msg.isCloseCmd());
+        if (ws_control) self.wsProcessControl(msg) else try self.mechanism.?.decode(msg);
 
         // Any traffic proves the peer is alive.
         if (self.has_timeout_timer) {
@@ -609,7 +709,7 @@ pub const StreamEngine = struct {
         }
 
         // As in libzmq, a malformed command is passed on, not an error.
-        if (msg.flags & Flags.command != 0) self.processCommandMessage(msg) catch {};
+        if (msg.flags & Flags.command != 0 and !ws_control) self.processCommandMessage(msg) catch {};
         if (self.metadata) |m| msg.setMetadata(m);
         self.session.?.pushMsg(msg) catch |e| {
             if (e == error.Again) self.process_msg = .push_one_then_decode_and_push;
@@ -697,6 +797,7 @@ pub const StreamEngine = struct {
 
     /// Reads into `buf`; an orderly shutdown by the peer is error.Pipe.
     fn read(self: *StreamEngine, buf: []u8) err.Error!usize {
+        if (build_options.wss) if (self.tls()) |t| return t.read(buf);
         const n = try net.read(self.s, buf);
         if (n == 0) {
             err.setErrno(c.EPIPE);
@@ -707,7 +808,16 @@ pub const StreamEngine = struct {
 
     /// Writes from `buf`; returns 0 if the socket buffer is full.
     fn write(self: *StreamEngine, buf: []const u8) err.Error!usize {
+        if (build_options.wss) if (self.tls()) |t| return t.write(buf);
         return net.write(self.s, buf);
+    }
+
+    /// The connection's TLS (wss://), once established.
+    fn tls(self: *StreamEngine) ?*Tls {
+        if (!build_options.wss) return null;
+        const st = self.ws orelse return null;
+        const t = st.tls orelse return null;
+        return if (t.established) t else null;
     }
 
     // --- mechanism host -------------------------------------------------------
@@ -807,6 +917,7 @@ pub const StreamEngine = struct {
     /// engine was destroyed.
     fn handshake(self: *StreamEngine) bool {
         if (self.kind == .raw) return true;
+        if (self.kind == .ws) return self.wsHandshake();
         std.debug.assert(self.greeting_bytes_read < self.greeting_size);
         const unversioned = self.receiveGreeting() orelse return false;
         const ok = if (unversioned)
@@ -945,6 +1056,11 @@ pub const StreamEngine = struct {
             self.fail(.protocol);
             return false;
         }
+        self.initMechanism(downgrade_sub);
+        return true;
+    }
+
+    fn initMechanism(self: *StreamEngine, downgrade_sub: bool) void {
         const o = &self.options;
         const kind: zmtp.MechanismKind = switch (o.mechanism) {
             c.ZMQ_NULL => .null,
@@ -952,6 +1068,7 @@ pub const StreamEngine = struct {
             c.ZMQ_CURVE => if (o.as_server) .curve_server else .curve_client,
             else => unreachable, // options only select mechanisms we build
         };
+        var app_metadata: [options_.max_app_metadata / 3]options_.Property = undefined;
         self.mechanism = zmtp.Mechanism.init(self.allocator, kind, .{
             .socket_type = o.type,
             .routing_id = o.routingId(),
@@ -965,10 +1082,170 @@ pub const StreamEngine = struct {
             .curve_secret_key = o.curve_secret_key,
             .curve_server_key = o.curve_server_key,
             .downgrade_sub = downgrade_sub,
+            .app_metadata = o.appMetadata(&app_metadata),
         }, self.host()) catch @panic("out of memory");
         self.next_msg = .next_handshake_command;
         self.process_msg = .process_handshake_command;
+    }
+
+    // --- WebSocket ---------------------------------------------------------------
+
+    fn wsMechanism(self: *const StreamEngine) ws_handshake.Mechanism {
+        return switch (self.options.mechanism) {
+            c.ZMQ_NULL => .null,
+            c.ZMQ_PLAIN => .plain,
+            c.ZMQ_CURVE => .curve,
+            else => unreachable, // options only select mechanisms we build
+        };
+    }
+
+    fn plugWs(self: *StreamEngine) void {
+        self.setHandshakeTimer();
+        const st = self.ws.?;
+        self.setPollin();
+        if (build_options.wss) if (st.tls_config) |cfg| {
+            // TLS first; the HTTP upgrade follows once it is established.
+            st.tls = @import("tls.zig").Tls.create(self.allocator, self.s, st.client, cfg) catch {
+                self.fail(.protocol);
+                return;
+            };
+            // The client speaks first.
+            if (st.client and self.tlsStep() != .pending) return;
+            _ = self.inEvent();
+            return;
+        };
+        if (st.client and !self.wsSendRequest()) return;
+        // Speculative read.
+        _ = self.inEvent();
+    }
+
+    /// Queues the client's upgrade request. False if the engine failed.
+    fn wsSendRequest(self: *StreamEngine) bool {
+        const st = self.ws.?;
+        st.key = ws_handshake.newKey(@bitCast(random.int(u128)));
+        const request = ws_handshake.writeRequest(&st.out, st.path, st.host, &st.key, ws_handshake.offered(self.wsMechanism())) catch {
+            // A path too long for the request buffer.
+            self.fail(.protocol);
+            return false;
+        };
+        self.outpos = request.ptr;
+        self.outsize = request.len;
+        self.setPollout();
         return true;
+    }
+
+    const TlsProgress = enum { established, pending, failed };
+
+    /// Advances the TLS handshake of wss://; once done, a client sends its
+    /// upgrade request. `.failed`: the engine is gone.
+    fn tlsStep(self: *StreamEngine) TlsProgress {
+        if (!build_options.wss) unreachable;
+        const st = self.ws.?;
+        const step = st.tls.?.handshake() catch {
+            self.socket.?.eventValue(c.ZMQ_EVENT_HANDSHAKE_FAILED_PROTOCOL, self.endpoint, c.ZMQ_PROTOCOL_ERROR_WS_UNSPECIFIED);
+            self.fail(.connection);
+            return .failed;
+        };
+        switch (step) {
+            .want_read => {
+                self.resetPollout();
+                return .pending;
+            },
+            .want_write => {
+                self.setPollout();
+                return .pending;
+            },
+            .done => {
+                self.resetPollout();
+                if (st.client and !self.wsSendRequest()) return .failed;
+                return .established;
+            },
+        }
+    }
+
+    /// Reads the peer's upgrade request (server) or response (client).
+    /// Returns false while it is incomplete, or if the engine failed.
+    fn wsHandshake(self: *StreamEngine) bool {
+        const st = self.ws.?;
+        if (build_options.wss) if (st.tls) |t| if (!t.established) {
+            if (self.tlsStep() != .established) return false;
+        };
+        // TLS may hold more than one read takes, which poll won't report:
+        // read until the head is complete or nothing is left.
+        const end = while (true) {
+            if (st.in_len == st.in.len) return self.wsHandshakeFailed();
+            const n = self.read(st.in[st.in_len..]) catch |e| {
+                if (e != error.Again) self.fail(.connection);
+                return false;
+            };
+            st.in_len += n;
+            if (ws_handshake.headEnd(st.in[0..st.in_len])) |end| break end;
+        };
+        const head = st.in[0..end];
+        const protocol = if (st.client)
+            ws_handshake.parseResponse(head, &st.key, self.wsMechanism()) catch return self.wsHandshakeFailed()
+        else blk: {
+            const request = ws_handshake.parseRequest(head, self.wsMechanism()) catch return self.wsHandshakeFailed();
+            const response = ws_handshake.writeResponse(&st.out, &ws_handshake.acceptKey(request.key), request.protocol) catch unreachable;
+            self.outpos = response.ptr;
+            self.outsize = response.len;
+            break :blk request.protocol;
+        };
+
+        // Bytes after the head are the peer's first frames.
+        self.inpos = st.in[end..].ptr;
+        self.insize = st.in_len - end;
+        self.encoder = zmtp.Encoder.init(self.allocator, if (st.client) .ws_masked else .ws, @intCast(self.options.out_batch_size)) catch @panic("out of memory");
+        self.decoder = zmtp.Decoder.init(self.allocator, if (st.client) .ws else .ws_masked, @intCast(self.options.in_batch_size), self.options.maxmsgsize, self.options.zero_copy) catch @panic("out of memory");
+
+        if (protocol == .zws) {
+            // No mechanism: each side sends its routing id first.
+            self.next_msg = .routing_id_msg;
+            self.process_msg = .process_routing_id_msg;
+            if (self.options.heartbeat_interval > 0 and !self.has_heartbeat_timer) {
+                self.addTimer(self.options.heartbeat_interval, heartbeat_ivl_timer_id);
+                self.has_heartbeat_timer = true;
+            }
+            self.socket.?.eventValue(c.ZMQ_EVENT_HANDSHAKE_SUCCEEDED, self.endpoint, 0);
+        } else {
+            // Subscriptions as 0x01/0x00 + topic data, as over WebSocket
+            // without CURVE. libzmq's CURVE sends them as SUBSCRIBE commands
+            // here, which its own WebSocket engine never recognises: its XPUB
+            // misses its SUB's subscriptions. Every XPUB takes the data form.
+            self.initMechanism(true);
+        }
+        self.setPollout();
+        return true;
+    }
+
+    /// Where outbound messages come from after a WebSocket ping or pong:
+    /// through the mechanism, or straight from the session with bare ZWS2.0
+    /// (libzmq's ws engine assumes a mechanism here).
+    fn wsNextAfterControl(self: *const StreamEngine) NextMsg {
+        return if (self.mechanism == null) .pull_msg_from_session else .pull_and_encode;
+    }
+
+    fn wsHandshakeFailed(self: *StreamEngine) bool {
+        self.socket.?.eventValue(c.ZMQ_EVENT_HANDSHAKE_FAILED_PROTOCOL, self.endpoint, c.ZMQ_PROTOCOL_ERROR_WS_UNSPECIFIED);
+        self.fail(.protocol);
+        return false;
+    }
+
+    /// A ping is answered with a pong; a close frame is echoed, then the
+    /// connection closes.
+    fn wsProcessControl(self: *StreamEngine, msg: *Msg) void {
+        // restartOutput, not outEvent: the close takes a second writable
+        // event (echo, then close the connection), and writability may not
+        // be polled while there is nothing to send.
+        if (msg.isPing()) {
+            self.next_msg = .produce_pong_message;
+            self.restartOutput();
+        } else if (msg.isCloseCmd()) {
+            const st = self.ws.?;
+            st.close_msg.copy(msg) catch unreachable;
+            self.next_msg = .produce_close_message;
+            self.restartOutput();
+        }
     }
 
     /// Pre-3.0 peers send their routing id as the first frame.
@@ -992,6 +1269,16 @@ pub const StreamEngine = struct {
     }
 
     fn producePingMessage(self: *StreamEngine, msg: *Msg) err.Error!void {
+        if (self.kind == .ws) {
+            msg.init();
+            msg.setFlags(Flags.command | Flags.ping);
+            self.next_msg = self.wsNextAfterControl();
+            if (!self.has_timeout_timer and self.heartbeat_timeout > 0) {
+                self.addTimer(self.heartbeat_timeout, heartbeat_timeout_timer_id);
+                self.has_timeout_timer = true;
+            }
+            return;
+        }
         // "\x04PING" + 2-byte TTL in deciseconds (+ no context).
         try msg.initSize(msg_.ping_cmd_name_size + 2);
         msg.setFlags(Flags.command);
@@ -1008,6 +1295,13 @@ pub const StreamEngine = struct {
     }
 
     fn producePongMessage(self: *StreamEngine, msg: *Msg) err.Error!void {
+        if (self.kind == .ws) {
+            // An empty WebSocket pong, outside the mechanism.
+            msg.init();
+            msg.setFlags(Flags.command | Flags.pong);
+            self.next_msg = self.wsNextAfterControl();
+            return;
+        }
         msg.move(&self.pong_msg) catch unreachable;
         const result = self.mechanism.?.encode(msg);
         self.next_msg = .pull_and_encode;

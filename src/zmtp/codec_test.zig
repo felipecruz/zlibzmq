@@ -97,7 +97,7 @@ fn expectMsgs(specs: []const Spec, got: *Received, flag_mask: u8) !void {
     try testing.expectEqual(specs.len, got.msgs.items.len);
     for (specs, got.msgs.items) |spec, *m| {
         try testing.expectEqualSlices(u8, spec.body, m.slice());
-        try testing.expectEqual(spec.flags & flag_mask, m.flags & (Flags.more | Flags.command));
+        try testing.expectEqual(spec.flags & flag_mask, m.flags & flag_mask);
     }
 }
 
@@ -174,6 +174,63 @@ test "v2 round trip" {
 test "v3.1 round trip" {
     try roundTrip(.v3_1, .v2, &sample, Flags.more);
     try roundTrip(.v3_1, .v2, &sample_cmd, Flags.more | Flags.command);
+}
+
+test "ZWS round trip, masked and not" {
+    const control = [_]Spec{
+        .{ .body = "", .flags = Flags.command | Flags.ping },
+        .{ .body = "", .flags = Flags.command | Flags.pong },
+        .{ .body = "bye", .flags = Flags.command | Flags.close_cmd },
+    };
+    const all = Flags.more | Flags.command | Flags.cmd_type_mask;
+    for ([_][2]bool{ .{ false, false }, .{ true, true } }) |m| {
+        const enc_kind: Encoder.Kind = if (m[0]) .ws_masked else .ws;
+        const dec_kind: Decoder.Kind = if (m[1]) .ws_masked else .ws;
+        try roundTrip(enc_kind, dec_kind, &sample, Flags.more);
+        try roundTrip(enc_kind, dec_kind, &sample_cmd, Flags.more | Flags.command);
+        try roundTrip(enc_kind, dec_kind, &control, all);
+    }
+}
+
+test "ZWS wire format" {
+    const prev = useTestAllocator();
+    defer msg_mod.allocator = prev;
+
+    // Final binary frame, unmasked, 3-byte payload: flags (MORE), body.
+    const wire = try encodeOne(.ws, .{ .body = "hi", .flags = Flags.more });
+    defer gpa.free(wire);
+    try testing.expectEqualSlices(u8, "\x82\x03\x01hi", wire);
+
+    // 16- and 64-bit payload sizes.
+    const mid = try encodeOne(.ws, .{ .body = &p300 });
+    defer gpa.free(mid);
+    try testing.expectEqualSlices(u8, &.{ 0x82, 126, 0x01, 0x2d, 0 }, mid[0..5]);
+    const big_body = try gpa.alloc(u8, 70000);
+    defer gpa.free(big_body);
+    @memset(big_body, 7);
+    const big = try encodeOne(.ws, .{ .body = big_body });
+    defer gpa.free(big);
+    try testing.expectEqualSlices(u8, &.{ 0x82, 127, 0, 0, 0, 0, 0, 1, 0x11, 0x71, 0 }, big[0..11]);
+
+    // A client's frames are masked; a server rejects unmasked ones and the
+    // other way around.
+    const masked = try encodeOne(.ws_masked, .{ .body = "hi" });
+    defer gpa.free(masked);
+    try testing.expectEqual(@as(u8, 0x83), masked[1]);
+    for ([_]struct { Decoder.Kind, []const u8 }{ .{ .ws_masked, wire }, .{ .ws, masked } }) |case| {
+        var dec = try Decoder.init(gpa, case[0], 64, -1, false);
+        defer dec.deinit();
+        var used: usize = 0;
+        try testing.expectError(error.Proto, dec.decode(case[1], &used));
+    }
+
+    // Fragments, unknown opcodes and empty binary frames are refused.
+    for ([_][]const u8{ "\x02\x01\x00", "\x83\x01\x00", "\x82\x00" }) |bad| {
+        var dec = try Decoder.init(gpa, .ws, 64, -1, false);
+        defer dec.deinit();
+        var used: usize = 0;
+        try testing.expectError(error.Proto, dec.decode(bad, &used));
+    }
 }
 
 test "v1 wire format" {

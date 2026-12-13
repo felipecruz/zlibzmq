@@ -13,6 +13,7 @@ const c = @import("zmq_h");
 const err = @import("../core/err.zig");
 const Msg = @import("../core/msg.zig").Msg;
 const Flags = @import("../core/msg.zig").Flags;
+const group_max_length = @import("../core/msg.zig").group_max_length;
 const Object = @import("../actor/object.zig").Object;
 const Own = @import("../actor/own.zig").Own;
 const Command = @import("../actor/command.zig").Command;
@@ -23,6 +24,8 @@ const Options = @import("../sock/options.zig").Options;
 const SocketBase = @import("../sock/socket_base.zig").SocketBase;
 const Address = @import("../net/address.zig").Address;
 const StreamEngine = @import("stream_engine.zig").StreamEngine;
+const UdpEngine = @import("udp_engine.zig").UdpEngine;
+const EndpointPair = @import("endpoint.zig").EndpointPair;
 const Connecter = @import("connecter.zig").Connecter;
 
 const linger_timer_id = 0x20;
@@ -44,12 +47,71 @@ pub const Session = struct {
     incomplete_in: bool = false,
     /// Termination was requested but waits for the pipes.
     pending: bool = false,
-    engine: ?*StreamEngine = null,
+    engine: ?Engine = null,
     has_linger_timer: bool = false,
     /// REQ sessions check that replies have the request envelope shape.
     req_state: ReqState = .bottom,
+    /// RADIO and DISH sessions send each message as a group frame then a
+    /// body frame.
+    group_state: GroupState = .group,
+    /// RADIO: the message whose group frame was sent, body still to go.
+    pending_msg: Msg = .empty(),
+    /// DISH: the group frame received, body still to come.
+    group_msg: Msg = .empty(),
+    /// ZMQ_HELLO_MSG goes out first on each new connection.
+    hello_pending: bool = true,
+
+    /// A TCP/IPC connection or a UDP endpoint.
+    const Engine = union(enum) {
+        stream: *StreamEngine,
+        udp: *UdpEngine,
+
+        fn terminate(self: Engine) void {
+            switch (self) {
+                inline else => |e| e.terminate(),
+            }
+        }
+
+        fn restartInput(self: Engine) bool {
+            return switch (self) {
+                inline else => |e| e.restartInput(),
+            };
+        }
+
+        fn restartOutput(self: Engine) void {
+            switch (self) {
+                inline else => |e| e.restartOutput(),
+            }
+        }
+
+        fn zapMsgAvailable(self: Engine) void {
+            // UDP has no security handshake.
+            self.stream.zapMsgAvailable();
+        }
+
+        fn getEndpoint(self: Engine) EndpointPair {
+            return switch (self) {
+                .stream => |e| e.getEndpoint(),
+                .udp => .{},
+            };
+        }
+
+        fn hasHandshakeStage(self: Engine) bool {
+            return switch (self) {
+                .stream => |e| e.hasHandshakeStage(),
+                .udp => false,
+            };
+        }
+
+        fn plug(self: Engine, io_thread: *IoThread, session: *Session) void {
+            switch (self) {
+                inline else => |e| e.plug(io_thread, session),
+            }
+        }
+    };
 
     const ReqState = enum { bottom, request_id, body };
+    const GroupState = enum { group, body };
 
     pub fn fromObject(o: *Object) *Session {
         return fromOwn(@fieldParentPtr("object", o));
@@ -94,6 +156,8 @@ pub const Session = struct {
         }
         if (self.engine) |e| e.terminate();
         if (self.addr) |a| a.destroy();
+        self.pending_msg.close() catch unreachable;
+        self.group_msg.close() catch unreachable;
         self.terminating_pipes.deinit(self.allocator());
         self.own.deinit();
         self.allocator().destroy(self);
@@ -111,6 +175,26 @@ pub const Session = struct {
 
     /// Next message for the engine to send; error.Again if none.
     pub fn pullMsg(self: *Session, msg: *Msg) err.Error!void {
+        return switch (self.options().type) {
+            c.ZMQ_RADIO => self.radioPullMsg(msg),
+            c.ZMQ_DISH => self.dishPullMsg(msg),
+            // libzmq's hello_msg_session_t serves the other types.
+            c.ZMQ_REQ => self.basePullMsg(msg),
+            else => self.helloPullMsg(msg),
+        };
+    }
+
+    fn helloPullMsg(self: *Session, msg: *Msg) err.Error!void {
+        const o = self.options();
+        if (self.hello_pending and o.can_send_hello_msg and o.hello_msg_size > 0) {
+            self.hello_pending = false;
+            try msg.initBuffer(o.helloMsg());
+            return;
+        }
+        return self.basePullMsg(msg);
+    }
+
+    fn basePullMsg(self: *Session, msg: *Msg) err.Error!void {
         const p = self.pipe orelse return error.Again;
         if (!p.read(msg)) return error.Again;
         self.incomplete_in = msg.hasMore();
@@ -118,8 +202,12 @@ pub const Session = struct {
 
     /// Hands a received message to the socket. On success `msg` is reset.
     pub fn pushMsg(self: *Session, msg: *Msg) err.Error!void {
-        if (self.options().type == c.ZMQ_REQ) return self.reqPushMsg(msg);
-        return self.basePushMsg(msg);
+        return switch (self.options().type) {
+            c.ZMQ_REQ => self.reqPushMsg(msg),
+            c.ZMQ_RADIO => self.radioPushMsg(msg),
+            c.ZMQ_DISH => self.dishPushMsg(msg),
+            else => self.basePushMsg(msg),
+        };
     }
 
     fn basePushMsg(self: *Session, msg: *Msg) err.Error!void {
@@ -167,6 +255,90 @@ pub const Session = struct {
         return error.Fault;
     }
 
+    /// Port of radio_session_t::push_msg: JOIN and LEAVE commands from a
+    /// DISH peer become join and leave messages for the socket.
+    fn radioPushMsg(self: *Session, msg: *Msg) err.Error!void {
+        if (msg.flags & Flags.command == 0) return self.basePushMsg(msg);
+        const data = msg.slice();
+        var join_leave: Msg = .empty();
+        const group = if (std.mem.startsWith(u8, data, "\x04JOIN")) blk: {
+            join_leave.initJoin();
+            break :blk data[5..];
+        } else if (std.mem.startsWith(u8, data, "\x05LEAVE")) blk: {
+            join_leave.initLeave();
+            break :blk data[6..];
+        } else return self.basePushMsg(msg);
+        join_leave.setGroup(group) catch |e| {
+            join_leave.close() catch unreachable;
+            // A group name too long for DISH to have sent is a protocol error.
+            return if (e == error.Inval) error.Proto else e;
+        };
+        self.basePushMsg(&join_leave) catch |e| {
+            join_leave.close() catch unreachable;
+            return e;
+        };
+        msg.close() catch unreachable;
+        msg.init();
+    }
+
+    /// Port of radio_session_t::pull_msg: each message goes out as a group
+    /// frame (with MORE) followed by the body.
+    fn radioPullMsg(self: *Session, msg: *Msg) err.Error!void {
+        switch (self.group_state) {
+            .group => {
+                try self.basePullMsg(&self.pending_msg);
+                const group = std.mem.span(self.pending_msg.groupName());
+                try msg.initBuffer(group);
+                msg.setFlags(Flags.more);
+                self.group_state = .body;
+            },
+            .body => {
+                msg.* = self.pending_msg;
+                self.pending_msg.init();
+                self.group_state = .group;
+            },
+        }
+    }
+
+    /// Port of dish_session_t::push_msg: a group frame (with MORE) then a
+    /// single-part body, which gets the group.
+    fn dishPushMsg(self: *Session, msg: *Msg) err.Error!void {
+        // Heartbeats and other commands are not part of the sequence.
+        if (msg.flags & Flags.command != 0) return self.basePushMsg(msg);
+        if (self.group_state == .group) {
+            if (!msg.hasMore() or msg.size() > group_max_length) return error.Fault;
+            self.group_msg.move(msg) catch unreachable;
+            self.group_state = .body;
+            return;
+        }
+        // Thread-safe sockets don't take multipart messages.
+        if (msg.hasMore()) return error.Fault;
+        // A retry after error.Again already has its group.
+        if (msg.groupName()[0] == 0) {
+            try msg.setGroup(self.group_msg.slice());
+            self.group_msg.close() catch unreachable;
+            self.group_msg.init();
+        }
+        try self.basePushMsg(msg);
+        self.group_state = .group;
+    }
+
+    /// Port of dish_session_t::pull_msg: join and leave messages from the
+    /// socket go out as JOIN and LEAVE commands.
+    fn dishPullMsg(self: *Session, msg: *Msg) err.Error!void {
+        try self.basePullMsg(msg);
+        if (!msg.isJoin() and !msg.isLeave()) return;
+        const name: []const u8 = if (msg.isJoin()) "\x04JOIN" else "\x05LEAVE";
+        const group = std.mem.span(msg.groupName());
+        var command: Msg = .empty();
+        try command.initSize(name.len + group.len);
+        @memcpy(command.slice()[0..name.len], name);
+        @memcpy(command.slice()[name.len..], group);
+        command.setFlags(Flags.command);
+        msg.close() catch unreachable;
+        msg.* = command;
+    }
+
     pub fn readZapMsg(self: *Session, msg: *Msg) err.Error!void {
         const p = self.zap_pipe orelse return error.NotConn;
         if (!p.read(msg)) return error.Again;
@@ -180,8 +352,14 @@ pub const Session = struct {
     }
 
     /// Forget per-connection state before reconnecting.
-    fn reset(self: *Session) void {
+    pub fn reset(self: *Session) void {
         self.req_state = .bottom;
+        self.hello_pending = true;
+        self.group_state = .group;
+        self.pending_msg.close() catch unreachable;
+        self.pending_msg.init();
+        self.group_msg.close() catch unreachable;
+        self.group_msg.init();
     }
 
     pub fn flush(self: *Session) void {
@@ -284,7 +462,7 @@ pub const Session = struct {
         return self.options().mechanism != c.ZMQ_NULL or self.options().zap_domain_size > 0;
     }
 
-    fn processAttach(self: *Session, engine: *StreamEngine) void {
+    fn processAttach(self: *Session, engine: Engine) void {
         std.debug.assert(self.engine == null);
         self.engine = engine;
         if (!engine.hasHandshakeStage()) self.engineReady();
@@ -302,6 +480,9 @@ pub const Session = struct {
             .{ conflate, conflate },
         ) catch @panic("out of memory");
         pipes[0].setEventSink(.{ .session = self });
+        const pair = self.engine.?.getEndpoint();
+        pipes[0].setEndpointPair(pair);
+        pipes[1].setEndpointPair(pair);
         self.pipe = pipes[0];
         self.own.object.sendBind(&self.socket.own, pipes[1], true);
     }
@@ -310,9 +491,20 @@ pub const Session = struct {
 
     /// The engine died (and freed itself).
     pub fn engineError(self: *Session, handshaked: bool, reason: ErrorReason) void {
-        _ = handshaked; // used by hello/disconnect/hiccup messages (draft)
         self.engine = null;
-        if (self.pipe != null) self.cleanPipes();
+        if (self.pipe) |p| {
+            self.cleanPipes();
+            const o = self.options();
+            // An accepted peer that went away: ZMQ_DISCONNECT_MSG.
+            if (!self.active and handshaked and o.can_recv_disconnect_msg and o.disconnect_msg_size > 0) {
+                p.setDisconnectMsg(o.disconnectMsg());
+                p.sendDisconnectMsg();
+            }
+            // A connection we'll re-establish: ZMQ_HICCUP_MSG.
+            if (self.active and handshaked and o.can_recv_hiccup_msg and o.hiccup_msg_size > 0) {
+                p.sendHiccupMsg(o.hiccupMsg());
+            }
+        }
 
         switch (reason) {
             .connection, .timeout => if (self.active) {
@@ -340,7 +532,7 @@ pub const Session = struct {
     fn reconnect(self: *Session) void {
         // ZMQ_IMMEDIATE: messages wait in the socket, not in a pipe to a
         // peer that isn't there; drop the pipe and recreate it on connect.
-        if (self.pipe != null and self.options().immediate == 1) {
+        if (self.pipe != null and self.options().immediate == 1 and self.addr.?.protocol != .udp) {
             const p = self.pipe.?;
             p.hiccup();
             p.terminate(false);
@@ -373,7 +565,7 @@ pub const Session = struct {
 
         // Subscribers resend their subscriptions on the new connection.
         const t = self.options().type;
-        if (self.pipe != null and (t == c.ZMQ_SUB or t == c.ZMQ_XSUB)) self.pipe.?.hiccup();
+        if (self.pipe != null and (t == c.ZMQ_SUB or t == c.ZMQ_XSUB or t == c.ZMQ_DISH)) self.pipe.?.hiccup();
     }
 
     fn sendTermEndpoint(self: *Session) void {
@@ -383,6 +575,20 @@ pub const Session = struct {
 
     fn startConnecting(self: *Session, wait: bool) void {
         std.debug.assert(self.active);
+        const addr = self.addr.?;
+        if (addr.protocol == .udp) {
+            // No connection to wait for: the engine starts right away.
+            const t = self.options().type;
+            const send = t == c.ZMQ_RADIO or t == c.ZMQ_DGRAM;
+            const recv = t == c.ZMQ_DISH or t == c.ZMQ_DGRAM;
+            const engine = UdpEngine.create(self.allocator(), self.options(), &addr.udp, send, recv) catch |e| switch (e) {
+                error.NoMem => @panic("out of memory"),
+                // Out of descriptors: like libzmq, give up on the endpoint.
+                else => return self.terminateOnError(),
+            };
+            self.processAttach(.{ .udp = engine });
+            return;
+        }
         const io_thread = self.own.object.ctx.chooseIoThread(self.options().affinity).?;
         const connecter = Connecter.create(io_thread, self, self.own.options, self.addr.?, wait) catch @panic("out of memory");
         self.own.launchChild(&connecter.own);
@@ -397,7 +603,7 @@ pub const Session = struct {
                 self.own.processSeqnum();
             },
             .attach => |engine| {
-                self.processAttach(engine);
+                self.processAttach(.{ .stream = engine });
                 self.own.processSeqnum();
             },
             .own => |child| {

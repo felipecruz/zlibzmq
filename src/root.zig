@@ -39,6 +39,7 @@ pub const tcp_address = @import("net/tcp_address.zig");
 pub const TcpAddress = tcp_address.TcpAddress;
 pub const ipc_address = @import("net/ipc_address.zig");
 pub const IpcAddress = ipc_address.IpcAddress;
+pub const udp_address = @import("net/udp_address.zig");
 pub const mechanism = @import("zmtp/mechanism.zig");
 pub const Mechanism = mechanism.Mechanism;
 pub const zap_client = @import("zmtp/zap_client.zig");
@@ -49,6 +50,10 @@ pub const Decoder = zmtp_decoder.Decoder;
 pub const net = @import("net/net.zig");
 pub const Session = @import("io/session.zig").Session;
 pub const StreamEngine = @import("io/stream_engine.zig").StreamEngine;
+pub const udp_engine = @import("io/udp_engine.zig");
+pub const ws_handshake = @import("io/ws_handshake.zig");
+pub const ws_address = @import("net/ws_address.zig");
+pub const vsock_address = @import("net/vsock_address.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

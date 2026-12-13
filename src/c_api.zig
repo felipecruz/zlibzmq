@@ -67,11 +67,6 @@ fn failValue(comptime T: type) T {
     };
 }
 
-/// Placeholder for functions not implemented yet.
-fn notImplemented(comptime T: type) T {
-    return fail(T, error.NotSup);
-}
-
 // ---------------------------------------------------------------------------
 // Errors, version, capabilities
 
@@ -259,7 +254,7 @@ pub fn zmq_msg_group(msg: [*c]Msg) callconv(.c) [*c]const u8 {
 // Sockets
 
 fn asSocket(p: ?*anyopaque) ?*zmq.SocketBase {
-    const socket: *zmq.SocketBase = @ptrCast(@alignCast(p orelse return null));
+    const socket = zmq.SocketBase.fromCHandle(p orelse return null);
     return if (socket.checkTag()) socket else null;
 }
 
@@ -281,7 +276,8 @@ fn recvMsg(socket: *zmq.SocketBase, msg: *zmq.Msg, flags: c_int) c_int {
 
 pub fn zmq_socket(ctx: ?*anyopaque, socket_type: c_int) callconv(.c) ?*anyopaque {
     const context = asCtx(ctx) orelse return fail(?*anyopaque, error.Fault);
-    return context.createSocket(socket_type) catch |e| fail(?*anyopaque, e);
+    const socket = context.createSocket(socket_type) catch |e| return fail(?*anyopaque, e);
+    return socket.cHandle();
 }
 pub fn zmq_close(s: ?*anyopaque) callconv(.c) c_int {
     const socket = asSocket(s) orelse return fail(c_int, error.NotSock);
@@ -291,6 +287,8 @@ pub fn zmq_close(s: ?*anyopaque) callconv(.c) c_int {
 pub fn zmq_setsockopt(s: ?*anyopaque, option: c_int, optval: ?*const anyopaque, optvallen: usize) callconv(.c) c_int {
     const socket = asSocket(s) orelse return fail(c_int, error.NotSock);
     const bytes: []const u8 = if (optval) |p| @as([*]const u8, @ptrCast(p))[0..optvallen] else &.{};
+    // libzmq: NULL clears the SOCKS proxy, an empty string is invalid.
+    if (option == c.ZMQ_SOCKS_PROXY and optval != null and optvallen == 0) return fail(c_int, error.Inval);
     socket.setsockopt(option, bytes) catch |e| return fail(c_int, e);
     return 0;
 }
@@ -429,10 +427,8 @@ pub fn zmq_socket_monitor_versioned(s: ?*anyopaque, addr: [*c]const u8, events: 
 }
 pub fn zmq_socket_monitor_pipes_stats(s: ?*anyopaque) callconv(.c) c_int {
     const socket = asSocket(s) orelse return fail(c_int, error.NotSock);
-    // libzmq requires ZMQ_EVENT_PIPES_STATS to be monitored.
-    if (socket.monitor_events & c.ZMQ_EVENT_PIPES_STATS == 0) return fail(c_int, error.Inval);
-    // TODO(phase 4): pipe statistics are gathered across io threads.
-    return notImplemented(c_int);
+    socket.queryPipesStats() catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_socket_get_peer_state(s: ?*anyopaque, routing_id: ?*const anyopaque, routing_id_size: usize) callconv(.c) c_int {
     const socket = asSocket(s) orelse return fail(c_int, error.NotSock);
@@ -440,23 +436,26 @@ pub fn zmq_socket_get_peer_state(s: ?*anyopaque, routing_id: ?*const anyopaque, 
     return socket.getPeerState(id) catch |e| fail(c_int, e);
 }
 pub fn zmq_join(s: ?*anyopaque, group: [*c]const u8) callconv(.c) c_int {
-    _ = group;
-    // RADIO/DISH are not ported; every socket here rejects groups.
-    _ = asSocket(s) orelse return fail(c_int, error.NotSock);
-    return fail(c_int, error.NotSup);
+    const socket = asSocket(s) orelse return fail(c_int, error.NotSock);
+    if (group == null) return fail(c_int, error.Inval);
+    socket.join(std.mem.span(group)) catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_leave(s: ?*anyopaque, group: [*c]const u8) callconv(.c) c_int {
-    _ = group;
-    _ = asSocket(s) orelse return fail(c_int, error.NotSock);
-    return fail(c_int, error.NotSup);
+    const socket = asSocket(s) orelse return fail(c_int, error.NotSock);
+    if (group == null) return fail(c_int, error.Inval);
+    socket.leave(std.mem.span(group)) catch |e| return fail(c_int, e);
+    return 0;
 }
 pub fn zmq_connect_peer(s: ?*anyopaque, addr: [*c]const u8) callconv(.c) u32 {
-    _ = .{ s, addr };
-    return notImplemented(u32);
+    const socket = asSocket(s) orelse return fail(u32, error.NotSock);
+    if (addr == null) return fail(u32, error.Inval);
+    return socket.connectPeer(std.mem.span(addr)) catch |e| fail(u32, e);
 }
 pub fn zmq_disconnect_peer(s: ?*anyopaque, routing_id: u32) callconv(.c) c_int {
-    _ = .{ s, routing_id };
-    return notImplemented(c_int);
+    const socket = asSocket(s) orelse return fail(c_int, error.NotSock);
+    socket.disconnectPeer(routing_id) catch |e| return fail(c_int, e);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,4 +1210,264 @@ test "a ZAP reply for a dropped connection does not reach the reconnection" {
         got += (try recvFrame(peer, reply[got..])).len;
     }
     try std.testing.expectEqualStrings(err_cmd, reply[66..][0..err_cmd.len]);
+}
+
+test "thread-safe sockets: one thread blocks in recv while another sends" {
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const server = zmq_socket(ctx, c.ZMQ_SERVER).?;
+    const client = zmq_socket(ctx, c.ZMQ_CLIENT).?;
+    defer for ([_]?*anyopaque{ client, server }) |s| {
+        _ = zmq_close(s);
+    };
+    var flag: c_int = 0;
+    var size: usize = @sizeOf(c_int);
+    try std.testing.expectEqual(0, zmq_getsockopt(client, c.ZMQ_THREAD_SAFE, &flag, &size));
+    try std.testing.expectEqual(1, flag);
+    var fd: c.zmq_fd_t = 0;
+    size = @sizeOf(c.zmq_fd_t);
+    try expectErrno(c.EINVAL, zmq_getsockopt(client, c.ZMQ_FD, &fd, &size));
+    try expectErrno(c.EINVAL, sendStr(client, "part", c.ZMQ_SNDMORE));
+
+    try std.testing.expectEqual(0, zmq_bind(server, "inproc://thread-safe"));
+    try std.testing.expectEqual(0, zmq_connect(client, "inproc://thread-safe"));
+
+    // The receiver blocks on the client while this thread keeps using it.
+    const Receiver = struct {
+        fn run(arg: ?*anyopaque) callconv(.c) void {
+            const s = arg.?;
+            for (0..100) |_| {
+                var buf: [16]u8 = undefined;
+                if (zmq_recv(s, &buf, buf.len, 0) != 5) @panic("recv");
+            }
+        }
+    };
+    const thread = zmq_threadstart(Receiver.run, client).?;
+    for (0..100) |_| {
+        try std.testing.expectEqual(4, sendStr(client, "ping", 0));
+        var msg: Msg = undefined;
+        try std.testing.expectEqual(0, zmq_msg_init(&msg));
+        try std.testing.expectEqual(4, zmq_msg_recv(&msg, server, 0));
+        const id = zmq_msg_routing_id(&msg);
+        try std.testing.expect(id != 0);
+        try std.testing.expectEqual(0, zmq_msg_close(&msg));
+        try std.testing.expectEqual(0, zmq_msg_init_size(&msg, 5));
+        @memcpy(@as([*]u8, @ptrCast(zmq_msg_data(&msg)))[0..5], "reply");
+        try std.testing.expectEqual(0, zmq_msg_set_routing_id(&msg, id));
+        try std.testing.expectEqual(5, zmq_msg_send(&msg, server, 0));
+    }
+    zmq_threadclose(thread);
+
+    // A reply to an unknown peer.
+    var msg: Msg = undefined;
+    try std.testing.expectEqual(0, zmq_msg_init_size(&msg, 1));
+    try std.testing.expectEqual(0, zmq_msg_set_routing_id(&msg, 0xdead));
+    try expectErrno(c.EHOSTUNREACH, zmq_msg_send(&msg, server, 0));
+    try std.testing.expectEqual(0, zmq_msg_close(&msg));
+}
+
+test "radio/dish: a long group fanned out to several dishes is freed once" {
+    // Report leaked messages and groups.
+    const prev = zmq.msg.allocator;
+    zmq.msg.allocator = std.testing.allocator;
+    defer zmq.msg.allocator = prev;
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const radio = zmq_socket(ctx, c.ZMQ_RADIO).?;
+    const dishes = [_]?*anyopaque{ zmq_socket(ctx, c.ZMQ_DISH).?, zmq_socket(ctx, c.ZMQ_DISH).?, zmq_socket(ctx, c.ZMQ_DISH).? };
+    defer {
+        for (dishes) |d| _ = zmq_close(d);
+        _ = zmq_close(radio);
+    }
+    // Longer than the 14 bytes kept inside a message.
+    const group = "a-group-name-longer-than-14";
+    try std.testing.expectEqual(0, zmq_bind(radio, "inproc://radio-dish"));
+    try std.testing.expectEqual(0, zmq_bind(radio, "tcp://127.0.0.1:*"));
+    var endpoint: [64]u8 = undefined;
+    var size: usize = endpoint.len;
+    try std.testing.expectEqual(0, zmq_getsockopt(radio, c.ZMQ_LAST_ENDPOINT, &endpoint, &size));
+    for (dishes, 0..) |d, i| {
+        try std.testing.expectEqual(0, zmq_join(d, group));
+        try std.testing.expectEqual(0, zmq_join(d, "other"));
+        // Two dishes over inproc, one over TCP (radio and dish sessions).
+        const rc = if (i < 2) zmq_connect(d, "inproc://radio-dish") else zmq_connect(d, @ptrCast(&endpoint));
+        try std.testing.expectEqual(0, rc);
+    }
+    try expectErrno(c.EINVAL, zmq_join(dishes[0], group));
+    try expectErrno(c.ENOTSUP, zmq_join(radio, group));
+
+    // Joins reach the radio asynchronously: send until all dishes got one.
+    var got: [dishes.len]bool = @splat(false);
+    var rounds: usize = 0;
+    while (std.mem.indexOfScalar(bool, &got, false) != null) : (rounds += 1) {
+        try std.testing.expect(rounds < 500);
+        // A small (by-value) and a large (shared payload) body.
+        for ([_]usize{ 5, 200 }) |len| {
+            var msg: Msg = undefined;
+            try std.testing.expectEqual(0, zmq_msg_init_size(&msg, len));
+            @memset(@as([*]u8, @ptrCast(zmq_msg_data(&msg)))[0..len], 'x');
+            try std.testing.expectEqual(0, zmq_msg_set_group(&msg, group));
+            try std.testing.expectEqual(@as(c_int, @intCast(len)), zmq_msg_send(&msg, radio, 0));
+        }
+        _ = usleep(2 * std.time.us_per_ms);
+        for (dishes, &got) |d, *g| {
+            while (true) {
+                var msg: Msg = undefined;
+                _ = zmq_msg_init(&msg);
+                defer _ = zmq_msg_close(&msg);
+                if (zmq_msg_recv(&msg, d, c.ZMQ_DONTWAIT) < 0) break;
+                try std.testing.expectEqualStrings(group, std.mem.span(zmq_msg_group(&msg)));
+                g.* = true;
+            }
+        }
+    }
+    try std.testing.expectEqual(0, zmq_leave(dishes[0], group));
+    try expectErrno(c.EINVAL, zmq_leave(dishes[0], group));
+}
+
+/// A self-signed P-256 certificate for "zeromq.org", valid until 2126, and
+/// its key (generated with openssl for this test).
+const test_wss_cert =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBdzCCAR2gAwIBAgIUR8I+OS3+C1SyMgQE91CNvlzKsR8wCgYIKoZIzj0EAwIw
+    \\FTETMBEGA1UEAwwKemVyb21xLm9yZzAgFw0yNjEyMTIyMTE0NTlaGA8yMTI2MTEx
+    \\ODIxMTQ1OVowFTETMBEGA1UEAwwKemVyb21xLm9yZzBZMBMGByqGSM49AgEGCCqG
+    \\SM49AwEHA0IABOG2QLS/HJ08YzPFhpDKkshRYf/eMqhGmFlycB4/LkFgPMi6rkMG
+    \\4h7XrEsjPp1K935X4VBlTJmKeKZEDkdubtajSTBHMB0GA1UdDgQWBBSFvO2c2SNo
+    \\EoOrt1VRrytqJdtFfzAPBgNVHRMBAf8EBTADAQH/MBUGA1UdEQQOMAyCCnplcm9t
+    \\cS5vcmcwCgYIKoZIzj0EAwIDSAAwRQIhAKp7PXhFy5vWOt6Rwx17RPGocKPdOchQ
+    \\R4JzTqrAK0uhAiB8dBYboCsF8iCqKZk1j7Sj02kkYKU/Wc+LtWjfY6fwSA==
+    \\-----END CERTIFICATE-----
+;
+const test_wss_key =
+    \\-----BEGIN PRIVATE KEY-----
+    \\MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgv0ntIYUXtlN816Mx
+    \\H+JVabSemMCJ3Y3s+7/Vf4/oQfKhRANCAAThtkC0vxydPGMzxYaQypLIUWH/3jKo
+    \\RphZcnAePy5BYDzIuq5DBuIe16xLIz6dSvd+V+FQZUyZinimRA5Hbm7W
+    \\-----END PRIVATE KEY-----
+;
+
+test "wss: certificates and hostnames are checked" {
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const server = zmq_socket(ctx, c.ZMQ_PULL).?;
+    defer _ = zmq_close(server);
+
+    if (zmq_has("WSS") == 0) {
+        try expectErrno(c.EPROTONOSUPPORT, zmq_bind(server, "wss://127.0.0.1:*"));
+        return;
+    }
+    // A server needs a certificate and key.
+    try expectErrno(c.EINVAL, zmq_bind(server, "wss://127.0.0.1:*"));
+    try std.testing.expectEqual(0, zmq_setsockopt(server, c.ZMQ_WSS_CERT_PEM, test_wss_cert, test_wss_cert.len));
+    try expectErrno(c.EINVAL, zmq_bind(server, "wss://127.0.0.1:*"));
+    try std.testing.expectEqual(0, zmq_setsockopt(server, c.ZMQ_WSS_KEY_PEM, test_wss_key, test_wss_key.len));
+    try std.testing.expectEqual(0, zmq_bind(server, "wss://127.0.0.1:*/path"));
+    var endpoint: [64]u8 = undefined;
+    var size: usize = endpoint.len;
+    try std.testing.expectEqual(0, zmq_getsockopt(server, c.ZMQ_LAST_ENDPOINT, &endpoint, &size));
+    try std.testing.expect(std.mem.startsWith(u8, &endpoint, "wss://127.0.0.1:"));
+    var timeout: c_int = 300;
+    try std.testing.expectEqual(0, zmq_setsockopt(server, c.ZMQ_RCVTIMEO, &timeout, @sizeOf(c_int)));
+
+    const Case = struct { trust: bool, hostname: ?[]const u8, ok: bool };
+    for ([_]Case{
+        .{ .trust = true, .hostname = "zeromq.org", .ok = true },
+        // Nobody vouches for the certificate.
+        .{ .trust = false, .hostname = "zeromq.org", .ok = false },
+        // The certificate is for another name.
+        .{ .trust = true, .hostname = "example.org", .ok = false },
+        // No hostname: the name isn't checked (as in libzmq).
+        .{ .trust = true, .hostname = null, .ok = true },
+    }) |case| {
+        const client = zmq_socket(ctx, c.ZMQ_PUSH).?;
+        defer _ = zmq_close(client);
+        var zero: c_int = 0;
+        try std.testing.expectEqual(0, zmq_setsockopt(client, c.ZMQ_LINGER, &zero, @sizeOf(c_int)));
+        if (case.trust) try std.testing.expectEqual(0, zmq_setsockopt(client, c.ZMQ_WSS_TRUST_PEM, test_wss_cert, test_wss_cert.len));
+        if (case.hostname) |h| try std.testing.expectEqual(0, zmq_setsockopt(client, c.ZMQ_WSS_HOSTNAME, h.ptr, h.len));
+        try std.testing.expectEqual(0, zmq_connect(client, @ptrCast(&endpoint)));
+        try std.testing.expectEqual(5, sendStr(client, "hello", 0));
+        var buf: [16]u8 = undefined;
+        const n = zmq_recv(server, &buf, buf.len, 0);
+        if (case.ok) {
+            try std.testing.expectEqual(5, n);
+            try std.testing.expectEqualStrings("hello", buf[0..5]);
+        } else {
+            try expectErrno(c.EAGAIN, n);
+        }
+        try std.testing.expectEqual(0, zmq_disconnect(client, @ptrCast(&endpoint)));
+    }
+}
+
+test "the first int behind a socket handle is not a file descriptor" {
+    // czmq's zsock_resolve reads it as one and treats the pointer as an fd
+    // if getsockopt() works or says ENOTSOCK (as for stdin's 0).
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const s = zmq_socket(ctx, c.ZMQ_PAIR).?;
+    defer _ = zmq_close(s);
+    const first: *const c_int = @ptrCast(@alignCast(s));
+    var sock_type: c_int = 0;
+    var len: std.c.socklen_t = @sizeOf(c_int);
+    try std.testing.expectEqual(@as(c_int, -1), std.c.getsockopt(first.*, std.posix.SOL.SOCKET, std.posix.SO.TYPE, @ptrCast(&sock_type), &len));
+    try std.testing.expectEqual(@as(c_int, @backingInt(std.posix.E.BADF)), err.errno());
+}
+
+test "ws: bare ZWS2.0 peers get pongs and close echoes" {
+    // What browsers speak (they can't offer "ZWS2.0/NULL": subprotocols are
+    // HTTP tokens). A ZMQ_STREAM socket plays the browser over raw TCP.
+    const ctx = zmq_ctx_new().?;
+    defer _ = zmq_ctx_term(ctx);
+    const server = zmq_socket(ctx, c.ZMQ_PUB).?;
+    defer _ = zmq_close(server);
+    const browser = zmq_socket(ctx, c.ZMQ_STREAM).?;
+    defer _ = zmq_close(browser);
+    var timeout: c_int = 2000;
+    try std.testing.expectEqual(0, zmq_setsockopt(browser, c.ZMQ_RCVTIMEO, &timeout, @sizeOf(c_int)));
+
+    try std.testing.expectEqual(0, zmq_bind(server, "ws://127.0.0.1:*"));
+    var endpoint: [64]u8 = undefined;
+    var size: usize = endpoint.len;
+    try std.testing.expectEqual(0, zmq_getsockopt(server, c.ZMQ_LAST_ENDPOINT, &endpoint, &size));
+    // ws://127.0.0.1:port/ -> tcp://127.0.0.1:port
+    const ws_ep = std.mem.sliceTo(&endpoint, 0);
+    var tcp_buf: [64]u8 = undefined;
+    const tcp_ep = try std.fmt.bufPrintSentinel(&tcp_buf, "tcp://{s}", .{ws_ep["ws://".len .. ws_ep.len - 1]}, 0);
+    try std.testing.expectEqual(0, zmq_connect(browser, tcp_ep.ptr));
+
+    var id_buf: [256]u8 = undefined;
+    const id = try awaitStreamConnection(browser, "", &id_buf);
+    const Wire = struct {
+        fn send(s: ?*anyopaque, peer: []const u8, bytes: []const u8) !void {
+            try std.testing.expectEqual(@as(c_int, @intCast(peer.len)), zmq_send(s, peer.ptr, peer.len, c.ZMQ_SNDMORE));
+            try std.testing.expectEqual(@as(c_int, @intCast(bytes.len)), zmq_send(s, bytes.ptr, bytes.len, 0));
+        }
+        /// Reads until `want` has arrived; empty: until the peer closes.
+        fn expect(s: ?*anyopaque, want: []const u8) !void {
+            var got: [1024]u8 = undefined;
+            var n: usize = 0;
+            while (true) {
+                var peer: [256]u8 = undefined;
+                _ = try recvFrame(s, &peer);
+                const data = try recvFrame(s, got[n..]);
+                if (data.len == 0) return std.testing.expectEqual(@as(usize, 0), want.len);
+                n += data.len;
+                if (want.len > 0 and std.mem.endsWith(u8, got[0..n], want)) return;
+            }
+        }
+    };
+    try Wire.send(browser, id, "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: ZWS2.0\r\n" ++
+        "Sec-WebSocket-Version: 13\r\n\r\n");
+    // The 101 response, then the server's (empty) routing id.
+    try Wire.expect(browser, "Sec-WebSocket-Protocol: ZWS2.0\r\n\r\n\x82\x01\x00");
+    // Masked frames with a zero key: our routing id, a ping, a close.
+    try Wire.send(browser, id, "\x82\x81\x00\x00\x00\x00\x00");
+    try Wire.send(browser, id, "\x89\x80\x00\x00\x00\x00");
+    try Wire.expect(browser, "\x8a\x00");
+    try Wire.send(browser, id, "\x88\x82\x00\x00\x00\x00\x03\xe8");
+    try Wire.expect(browser, "\x88\x02\x03\xe8");
+    // Then the server closes the connection.
+    try Wire.expect(browser, "");
 }

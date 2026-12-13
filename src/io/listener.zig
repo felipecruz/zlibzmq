@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! A bound TCP or IPC endpoint (libzmq's stream_listener_base_t with
-//! tcp_listener_t / ipc_listener_t). Lives in an io thread; each accepted
+//! A bound TCP, IPC or WebSocket endpoint (libzmq's stream_listener_base_t
+//! with tcp_listener_t / ipc_listener_t / ws_listener_t). Lives in an io thread; each accepted
 //! connection gets an engine and a new session, owned by this listener's
 //! socket.
 //! Diagrams: src/io/README.md.
@@ -21,10 +21,12 @@ const net = @import("../net/net.zig");
 const EndpointPair = @import("endpoint.zig").EndpointPair;
 const Session = @import("session.zig").Session;
 const StreamEngine = @import("stream_engine.zig").StreamEngine;
+const ws_address = @import("../net/ws_address.zig");
+const vsock_address = @import("../net/vsock_address.zig");
 
 const Fd = fd_.Fd;
 
-pub const Transport = enum { tcp, ipc };
+pub const Transport = enum { tcp, ipc, ws, wss, vsock };
 
 pub const Listener = struct {
     own: Own,
@@ -39,6 +41,8 @@ pub const Listener = struct {
     filename: []u8 = &.{},
     /// IPC wildcard bind: the temporary directory holding the file (owned).
     tmp_dirname: []u8 = &.{},
+    /// WebSocket: the bound path, "/" by default (owned).
+    ws_path: []u8 = &.{},
 
     pub fn fromObject(o: *Object) *Listener {
         return fromOwn(@fieldParentPtr("object", o));
@@ -76,6 +80,7 @@ pub const Listener = struct {
         a.free(self.endpoint);
         a.free(self.filename);
         a.free(self.tmp_dirname);
+        a.free(self.ws_path);
         self.own.deinit();
         a.destroy(self);
     }
@@ -86,6 +91,16 @@ pub const Listener = struct {
         switch (self.transport) {
             .tcp => try self.setLocalTcpAddress(address),
             .ipc => try self.setLocalIpcAddress(address),
+            .vsock => try self.setLocalVsockAddress(address),
+            .ws, .wss => {
+                const uri = ws_address.parse(address) orelse return error.Inval;
+                self.ws_path = self.allocator().dupe(u8, uri.path) catch return error.NoMem;
+                try self.setLocalTcpAddress(uri.host_port);
+                // "ws://host:port" + path, like libzmq's ws_listener_t.
+                const tcp_name = self.endpoint;
+                defer self.allocator().free(tcp_name);
+                self.endpoint = try self.wsName(self.s, .local);
+            },
         }
         self.socket.eventValue(c.ZMQ_EVENT_LISTENING, EndpointPair.unconnectedBind(self.endpoint), @intCast(self.s));
     }
@@ -103,6 +118,24 @@ pub const Listener = struct {
             if (sys.listen(self.s, o.backlog) != 0) return err.lastError();
         }
         self.endpoint = try net.socketName(self.allocator(), .tcp, self.s, .local);
+    }
+
+    fn setLocalVsockAddress(self: *Listener, address: []const u8) err.Error!void {
+        if (!vsock_address.supported) return error.ProtoNoSupport else {
+            const o = self.options();
+            if (o.use_fd != -1) {
+                self.s = o.use_fd;
+            } else {
+                var va: vsock_address.VsockAddress = .{};
+                try va.resolve(address);
+                self.s = try net.ip.openSocket(sys.AF_VSOCK, sys.SOCK_STREAM, 0);
+                errdefer self.closeFd();
+                const sa = va.sockaddr();
+                try net.ip.bind(self.s, @ptrCast(&sa), @sizeOf(@TypeOf(sa)));
+                if (sys.listen(self.s, o.backlog) != 0) return err.lastError();
+            }
+            self.endpoint = try net.socketName(self.allocator(), .vsock, self.s, .local);
+        }
     }
 
     fn setLocalIpcAddress(self: *Listener, address: []const u8) err.Error!void {
@@ -209,7 +242,7 @@ pub const Listener = struct {
         errdefer fd_.close(fd);
         fd_.setCloseOnExec(fd) catch {};
         net.ip.setNosigpipe(fd) catch |e| return if (e == error.Inval) error.ConnReset else e;
-        if (self.transport == .tcp) {
+        if (self.transport == .tcp or self.transport == .ws or self.transport == .wss) {
             const o = self.options();
             if (!net.acceptFilterMatches(o, @ptrCast(&ss), ss_len)) return error.ConnAborted;
             if (o.tos != 0) net.ip.setIpTypeOfService(fd, o.tos);
@@ -221,12 +254,32 @@ pub const Listener = struct {
         return fd;
     }
 
+    /// "ws://host:port" + the bound path, for one end of `fd` (caller frees).
+    fn wsName(self: *Listener, fd: Fd, end: net.ip.SocketEnd) error{NoMem}![]u8 {
+        const a = self.allocator();
+        const name = try net.socketName(a, if (self.transport == .wss) .wss else .ws, fd, end);
+        defer a.free(name);
+        return std.mem.concat(a, u8, &.{ name, self.ws_path }) catch error.NoMem;
+    }
+
     fn createEngine(self: *Listener, fd: Fd) void {
         const a = self.allocator();
-        const proto: net.Protocol = if (self.transport == .tcp) .tcp else .ipc;
-        const local = net.socketName(a, proto, fd, .local) catch @panic("out of memory");
-        const remote = net.socketName(a, proto, fd, .remote) catch @panic("out of memory");
-        const engine = StreamEngine.create(a, fd, &self.own.options, .{ .local = local, .remote = remote, .kind = .bind }) catch @panic("out of memory");
+        const engine = if (self.transport == .ws or self.transport == .wss) blk: {
+            const local = self.wsName(fd, .local) catch @panic("out of memory");
+            const remote = self.wsName(fd, .remote) catch @panic("out of memory");
+            const tls = if (self.transport == .wss) self.options().wss.? else null;
+            break :blk StreamEngine.createWs(a, fd, &self.own.options, .{ .local = local, .remote = remote, .kind = .bind }, .{ .client = false, .tls = tls }) catch @panic("out of memory");
+        } else blk: {
+            const proto: net.Protocol = switch (self.transport) {
+                .tcp => .tcp,
+                .ipc => .ipc,
+                .vsock => .vsock,
+                .ws, .wss => unreachable,
+            };
+            const local = net.socketName(a, proto, fd, .local) catch @panic("out of memory");
+            const remote = net.socketName(a, proto, fd, .remote) catch @panic("out of memory");
+            break :blk StreamEngine.create(a, fd, &self.own.options, .{ .local = local, .remote = remote, .kind = .bind }) catch @panic("out of memory");
+        };
         const pair = engine.endpoint;
 
         // The session goes to the least loaded io thread, like a connect.

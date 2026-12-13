@@ -38,6 +38,12 @@ const PendingConnection = struct {
 const tag_good: u32 = 0xabadcafe;
 const tag_bad: u32 = 0xdeadbeef;
 
+/// Where commands for a thread id go.
+const Slot = union(enum) {
+    mailbox: *Mailbox(Command),
+    socket: *SocketBase,
+};
+
 pub const Ctx = struct {
     pub const term_tid: u32 = 0;
     pub const reaper_tid: u32 = 1;
@@ -52,7 +58,7 @@ pub const Ctx = struct {
     slot_sync: sync.Mutex = .{},
     sockets: std.ArrayList(*SocketBase) = .empty,
     empty_slots: std.ArrayList(u32) = .empty,
-    slots: []?*Mailbox(Command) = &.{},
+    slots: []?Slot = &.{},
     term_mailbox: Mailbox(Command),
     reaper: ?*Reaper = null,
     io_threads: std.ArrayList(*IoThread) = .empty,
@@ -261,20 +267,20 @@ pub const Ctx = struct {
         self.opt_sync.unlock();
 
         const slot_count = max_sockets + ios + 2;
-        self.slots = self.allocator.alloc(?*Mailbox(Command), slot_count) catch return error.NoMem;
+        self.slots = self.allocator.alloc(?Slot, slot_count) catch return error.NoMem;
         @memset(self.slots, null);
-        self.slots[term_tid] = &self.term_mailbox;
+        self.slots[term_tid] = .{ .mailbox = &self.term_mailbox };
 
         const reaper = try Reaper.create(self, reaper_tid);
         self.reaper = reaper;
-        self.slots[reaper_tid] = &reaper.mailbox;
+        self.slots[reaper_tid] = .{ .mailbox = &reaper.mailbox };
         try reaper.start(thread_params);
 
         var tid: u32 = 2;
         while (tid < ios + 2) : (tid += 1) {
             const t = try IoThread.create(self, tid);
             self.io_threads.append(self.allocator, t) catch return error.NoMem;
-            self.slots[tid] = &t.mailbox;
+            self.slots[tid] = .{ .mailbox = &t.mailbox };
             try t.start(thread_params);
         }
 
@@ -302,7 +308,7 @@ pub const Ctx = struct {
 
         const s = try SocketBase.create(self, socket_type, slot);
         self.sockets.append(self.allocator, s) catch return error.NoMem;
-        self.slots[slot] = &s.mailbox;
+        self.slots[slot] = .{ .socket = s };
         return s;
     }
 
@@ -334,7 +340,11 @@ pub const Ctx = struct {
     }
 
     pub fn sendCommand(self: *Ctx, tid: u32, cmd: Command) void {
-        self.slots[tid].?.send(cmd) catch @panic("out of memory");
+        const result = switch (self.slots[tid].?) {
+            .mailbox => |m| m.send(cmd),
+            .socket => |s| s.sendCommand(cmd),
+        };
+        result catch @panic("out of memory");
     }
 
     // --- inproc endpoints ---------------------------------------------------
@@ -468,22 +478,33 @@ pub const Ctx = struct {
         // connecting socket may be freed by the reaper.
         const send_routing_id = connect_options.recv_routing_id and p.endpoint.socket.checkTag();
 
+        // The connecting socket gets the bind socket's disconnect message.
+        var disconnect_msg: Msg = .empty();
+        if (bind_options.can_recv_disconnect_msg and bind_options.disconnect_msg_size > 0)
+            disconnect_msg.initBuffer(bind_options.disconnectMsg()) catch @panic("out of memory");
+
         switch (side) {
             .bind_side => {
                 // We are in the binding socket's thread: attach directly. The
                 // connecting pipe belongs to the other thread, so its HWMs
                 // travel in the command.
                 bind_socket.processCommand(.{ .destination = &bind_socket.own.object, .args = .{ .bind = p.bind_pipe } });
-                bind_socket.own.object.sendInprocConnected(p.endpoint.socket, p.connect_pipe, connect_hwms);
+                bind_socket.own.object.sendInprocConnected(p.endpoint.socket, p.connect_pipe, connect_hwms, disconnect_msg);
             },
             .connect_side => {
                 // We are in the connecting socket's thread.
                 p.connect_pipe.applyHwms(connect_hwms);
+                if (disconnect_msg.size() > 0) {
+                    p.connect_pipe.disconnect_msg.close() catch unreachable;
+                    p.connect_pipe.disconnect_msg = disconnect_msg;
+                }
                 p.connect_pipe.object.sendBind(&bind_socket.own, p.bind_pipe, false);
             },
         }
 
         // A routing-id-aware connecting socket expects the bind side's id.
         if (send_routing_id) pipe_.sendRoutingId(p.bind_pipe, bind_options);
+        // The bind side's hello message goes to the connecting socket.
+        if (bind_options.can_send_hello_msg and bind_options.hello_msg_size > 0) pipe_.sendHelloMsg(p.bind_pipe, bind_options);
     }
 };

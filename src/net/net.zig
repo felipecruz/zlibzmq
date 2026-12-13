@@ -15,6 +15,7 @@ pub const TcpAddress = @import("tcp_address.zig").TcpAddress;
 pub const TcpAddressMask = @import("tcp_address.zig").TcpAddressMask;
 pub const IpcAddress = @import("ipc_address.zig").IpcAddress;
 pub const Protocol = @import("address.zig").Protocol;
+const vsock_address = @import("vsock_address.zig");
 
 const Fd = c_int;
 
@@ -27,6 +28,7 @@ pub fn socketParams(o: *const Options) tcp.SocketParams {
         .bound_device = o.boundDevice(),
         .sndbuf = o.sndbuf,
         .rcvbuf = o.rcvbuf,
+        .busy_poll = o.busy_poll,
     };
 }
 
@@ -45,6 +47,21 @@ pub fn socketName(allocator: std.mem.Allocator, protocol: Protocol, fd: Fd, end:
     const name: []const u8 = if (len == 0) "" else switch (protocol) {
         .tcp => TcpAddress.fromSockaddr(@ptrCast(&ss), len).toString(&buf) catch "",
         .ipc => IpcAddress.fromSockaddr(@ptrCast(&ss), len).toString(&buf) catch "",
+        .udp => unreachable, // UDP endpoints have no connected sockets
+        .vsock => if (vsock_address.supported)
+            vsock_address.VsockAddress.fromSockaddr(@ptrCast(&ss)).toString(&buf) catch ""
+        else
+            unreachable,
+        // "ws://" / "wss://" + host:port; the caller adds the path.
+        .ws, .wss => blk: {
+            var tcp_buf: [TcpAddress.max_string_len]u8 = undefined;
+            const name = TcpAddress.fromSockaddr(@ptrCast(&ss), len).toString(&tcp_buf) catch break :blk "";
+            const rest = name["tcp://".len..];
+            const scheme = if (protocol == .ws) "ws://" else "wss://";
+            @memcpy(buf[0..scheme.len], scheme);
+            @memcpy(buf[scheme.len..][0..rest.len], rest);
+            break :blk buf[0 .. scheme.len + rest.len];
+        },
     };
     return allocator.dupe(u8, name) catch error.NoMem;
 }

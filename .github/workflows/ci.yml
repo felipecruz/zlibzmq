@@ -77,16 +77,18 @@ jobs:
             brew install libsodium pkg-config
           fi
       - name: Build
-        run: zig build -Ddraft=${{ matrix.draft }}
+        # Draft builds also build wss:// (Mbed TLS, fetched by zig build).
+        run: zig build -Ddraft=${{ matrix.draft }} -Dwss=${{ matrix.draft }}
       - name: Unit tests
-        run: zig build test -Ddraft=${{ matrix.draft }}
+        run: zig build test -Ddraft=${{ matrix.draft }} -Dwss=${{ matrix.draft }}
       - name: Upstream conformance tests
-        run: zig build conformance -Ddraft=${{ matrix.draft }} -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
+        run: zig build conformance -Ddraft=${{ matrix.draft }} -Dwss=${{ matrix.draft }} -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
       - name: C example through the shared library
         run: zig build example-reqrep -Ddraft=${{ matrix.draft }}
       - name: Upstream fuzz tests over a generated corpus
         run: zig build fuzz -Ddraft=${{ matrix.draft }} -Dlibzmq=libzmq-ref --summary all
       - name: Install the reference C libzmq
+        if: ${{ !matrix.draft }}
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             .github/scripts/apt-install.sh libzmq3-dev pkg-config
@@ -94,8 +96,19 @@ jobs:
             brew install zeromq
           fi
       - name: Wire interop with the reference C libzmq
+        if: ${{ !matrix.draft }}
         # Homebrew's prefix (/opt/homebrew) on macOS, pkg-config on Linux.
-        run: zig build interop -Ddraft=${{ matrix.draft }} --summary all
+        run: zig build interop --summary all
+      # Distribution packages are stable builds without WebSocket: build the
+      # pinned libzmq with drafts, ws, wss and CURVE for the draft matrix.
+      - name: Build the reference C libzmq (drafts, ws, wss, curve)
+        if: ${{ matrix.draft }}
+        run: |
+          .github/scripts/apt-install.sh cmake g++ libgnutls28-dev libsodium-dev
+          .github/scripts/build-libzmq-ref.sh libzmq-ref "$RUNNER_TEMP/libzmq-ref-install"
+      - name: Wire interop with the reference C libzmq (draft, ws, wss, udp)
+        if: ${{ matrix.draft }}
+        run: zig build interop -Ddraft=true -Dwss=true -Dref-libzmq="$RUNNER_TEMP/libzmq-ref-install" --summary all
       - name: pyzmq test suite against zlibzmq
         # Draft builds would need the draft socket types (Phase 6).
         if: ${{ !matrix.draft }}
@@ -142,6 +155,10 @@ jobs:
         run: zig build test -Dtsan=true
       - name: Conformance tests under ThreadSanitizer
         run: zig build conformance -Dtsan=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
+      # The thread-safe socket types exist in draft builds only.
+      - name: Draft conformance tests under ThreadSanitizer
+        if: runner.os == 'Linux'
+        run: zig build conformance -Ddraft=true -Dwss=true -Dtsan=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
 
   valgrind:
     name: valgrind (ubuntu-latest)
@@ -172,6 +189,9 @@ jobs:
     name: coverage (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # Informational until the runners' kcov output matches local runs (the
+    # README badge is off meanwhile).
+    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -193,18 +213,21 @@ jobs:
         run: zig build test -Dcoverage=true
       - name: Conformance tests under kcov
         run: zig build conformance -Dcoverage=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
-      # kcov's automatic kcov-merged comes out empty on the x86_64 runners, so
-      # merge the per-binary reports (the hashed directories) explicitly.
-      - name: Merge coverage
-        run: |
-          ls -la zig-out/coverage
-          kcov --merge "$PWD/coverage" "$PWD"/zig-out/coverage/*.*/
-          find coverage -maxdepth 2 -name coverage.json
+      # The numbers come from the per-binary reports (kcov's own merges have
+      # come out empty or partial on the runners); kcov --merge only builds
+      # the browsable HTML report.
       - name: Coverage summary
         run: |
+          # Diagnostics for the partial/missing reports seen on the runners.
+          kcov --version
+          ls -la zig-out/coverage | head -20
+          echo "per-binary reports: $(find zig-out/coverage -name cobertura.xml | wc -l)"
           mkdir badge
-          python3 .github/scripts/coverage-summary.py coverage/kcov-merged/coverage.json \
+          python3 .github/scripts/coverage-summary.py zig-out/coverage \
             --badge badge/coverage.json >> "$GITHUB_STEP_SUMMARY"
+          head -1 "$GITHUB_STEP_SUMMARY"
+      - name: Merged HTML report
+        run: kcov --merge "$PWD/coverage" "$PWD"/zig-out/coverage/*.*/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report

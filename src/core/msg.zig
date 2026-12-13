@@ -413,11 +413,13 @@ pub const Msg = extern struct {
         return self.slice()[offset..];
     }
 
-    /// Adds `refs` references to the payload (used when one message is
-    /// fanned out to several pipes).
+    /// Adds `refs` references to the payload and the group (used when one
+    /// message is fanned out to several pipes). Unlike libzmq's add_refs,
+    /// this counts a long group too: every copy closes it.
     pub fn addRefs(self: *Msg, refs: u32) void {
         std.debug.assert(self.metadata == null);
         if (refs == 0) return;
+        if (self.group.kind == .long) _ = self.group.long.content.ref_count.fetchAdd(refs, .monotonic);
         switch (self.kind) {
             .lmsg, .zclmsg => {
                 const rc = &self.body.content.ptr.ref_count;
@@ -437,9 +439,20 @@ pub const Msg = extern struct {
     pub fn rmRefs(self: *Msg, refs: u32) bool {
         std.debug.assert(self.metadata == null);
         if (refs == 0) return true;
+        var released = false;
+        if (self.group.kind == .long) {
+            const lg = self.group.long.content;
+            if (lg.ref_count.fetchSub(refs, .acq_rel) == refs) {
+                allocator.destroy(lg);
+                released = true;
+            }
+        }
         const shared_content = (self.kind == .lmsg or self.kind == .zclmsg) and self.flags & Flags.shared != 0;
         if (!shared_content) {
-            self.close() catch unreachable;
+            // The payload is not reference counted: these were its last
+            // references (the group, if any, was dropped above).
+            if (self.kind == .lmsg or self.kind == .zclmsg) releaseContent(self.kind, self.body.content.ptr);
+            self.kind = .closed;
             return false;
         }
         const content = self.body.content.ptr;
@@ -447,7 +460,7 @@ pub const Msg = extern struct {
             releaseContent(self.kind, content);
             return false;
         }
-        return true;
+        return !released;
     }
 
     pub fn routingId(self: *const Msg) u32 {
@@ -573,6 +586,16 @@ test "groups" {
     try long.close();
     try testing.expectEqualStrings("a-group-name-longer-than-14", std.mem.span(copy.groupName()));
     try copy.close();
+
+    // Fanned out to three pipes, one of which was full.
+    var fan: Msg = .empty();
+    try fan.setGroup("a-group-name-longer-than-14");
+    fan.addRefs(2);
+    try testing.expectEqual(@as(u32, 3), fan.group.long.content.ref_count.load(.monotonic));
+    var copies: [2]Msg = .{ fan, fan };
+    _ = fan.rmRefs(1);
+    for (&copies) |*m2| try m2.close();
+
     try m.close();
     const too_long: [256]u8 = @splat('x');
     try testing.expectError(error.Inval, m.setGroup(&too_long));

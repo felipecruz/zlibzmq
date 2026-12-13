@@ -23,7 +23,7 @@ pub const Item = c.zmq_pollitem_t;
 const pollitems_dflt = 16;
 
 fn asSocket(p: *anyopaque) err.Error!*SocketBase {
-    const socket: *SocketBase = @ptrCast(@alignCast(p));
+    const socket = SocketBase.fromCHandle(p);
     return if (socket.checkTag()) socket else error.NotSock;
 }
 
@@ -149,9 +149,8 @@ pub fn poll(items: ?[*]Item, nitems: c_int, timeout: c_long) err.Error!usize {
     return nevents;
 }
 
-/// See SocketPoller.isThreadSafe.
-fn isThreadSafe(_: *const SocketBase) bool {
-    return false;
+fn isThreadSafe(socket: *const SocketBase) bool {
+    return socket.thread_safe;
 }
 
 /// zmq_poll on top of SocketPoller, used when an item is a thread-safe
@@ -405,8 +404,8 @@ test "sockets" {
     try b.connect("inproc://zmq-poll");
 
     var items = [_]Item{
-        .{ .socket = a, .fd = 0, .events = c.ZMQ_POLLIN, .revents = 0 },
-        .{ .socket = b, .fd = 0, .events = c.ZMQ_POLLIN | c.ZMQ_POLLOUT, .revents = 0 },
+        .{ .socket = a.cHandle(), .fd = 0, .events = c.ZMQ_POLLIN, .revents = 0 },
+        .{ .socket = b.cHandle(), .fd = 0, .events = c.ZMQ_POLLIN | c.ZMQ_POLLOUT, .revents = 0 },
     };
     try std.testing.expectEqual(1, try poll(&items, 2, 0));
     try std.testing.expectEqual(0, items[0].revents);
@@ -435,7 +434,7 @@ test "sockets" {
     try std.testing.expectError(error.Inval, poller.add(a, null, c.ZMQ_POLLIN));
     var events: [2]SocketPoller.Event = undefined;
     try std.testing.expectEqual(1, try poller.wait(&events, -1));
-    try std.testing.expectEqual(@as(?*anyopaque, a), events[0].socket);
+    try std.testing.expectEqual(@as(?*anyopaque, a.cHandle()), events[0].socket);
     try std.testing.expectEqual(fd_.retired, events[0].fd);
 
     var in: Msg = .empty();
@@ -454,7 +453,7 @@ test "context termination interrupts blocked polls" {
 
         fn run(self: *@This(), socket: *SocketBase) void {
             defer socket.close();
-            var items = [_]Item{.{ .socket = socket, .fd = 0, .events = c.ZMQ_POLLIN, .revents = 0 }};
+            var items = [_]Item{.{ .socket = socket.cHandle(), .fd = 0, .events = c.ZMQ_POLLIN, .revents = 0 }};
             self.poll_result = poll(&items, 1, -1);
             const poller = SocketPoller.create(std.testing.allocator) catch return;
             defer poller.destroy();

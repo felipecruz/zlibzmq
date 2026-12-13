@@ -7,6 +7,8 @@ const Pipe = @import("../pipe/pipe.zig").Pipe;
 const UPipe = @import("../pipe/pipe.zig").UPipe;
 const SocketBase = @import("../sock/socket_base.zig").SocketBase;
 const StreamEngine = @import("../io/stream_engine.zig").StreamEngine;
+const Msg = @import("../core/msg.zig").Msg;
+const EndpointPair = @import("../io/endpoint.zig").EndpointPair;
 
 pub const Command = struct {
     destination: *Object,
@@ -43,12 +45,19 @@ pub const Command = struct {
         reaped,
         /// Bind side processed a pending inproc connection: the connecting
         /// socket finishes setting up its end of the pipe, on its own thread.
-        inproc_connected: struct { pipe: *Pipe, hwms: Pipe.Hwms },
+        /// The bind side's ZMQ_DISCONNECT_MSG (empty if none) travels
+        /// along: the pipe belongs to the connecting socket's thread.
+        inproc_connected: struct { pipe: *Pipe, hwms: Pipe.Hwms, disconnect_msg: Msg },
         /// A session gives up on its endpoint (reconnect disabled or
         /// refused): the socket unbinds/disconnects it. Owned string.
         term_endpoint: []u8,
         /// The connecter hit ZMQ_RECONNECT_STOP_CONN_REFUSED.
         conn_failed,
+        /// zmq_socket_monitor_pipes_stats: the socket's pipe end asks its
+        /// peer end (in the session's thread) for its queue size...
+        pipe_peer_stats: struct { queue_count: u64, socket: *SocketBase, endpoint: *EndpointPair },
+        /// ...which answers the socket with both (endpoint owned).
+        pipe_stats_publish: struct { outbound: u64, inbound: u64, endpoint: *EndpointPair },
         /// Sent to the context's term mailbox once all sockets are gone.
         done,
     };

@@ -16,6 +16,73 @@ const z85 = @import("../core/z85.zig");
 /// copied by value, so the list is a fixed array.
 pub const max_accept_filters = 16;
 
+/// ZMQ_HELLO_MSG / ZMQ_DISCONNECT_MSG / ZMQ_HICCUP_MSG size limit (libzmq:
+/// unbounded); fixed buffers for the same reason.
+pub const max_notify_msg = 255;
+
+/// Bytes of ZMQ_METADATA kept: each entry takes 3 bytes plus its name and
+/// value (libzmq: unbounded).
+pub const max_app_metadata = 1024;
+
+/// ZMQ_WSS_* (wss://, -Dwss=true). Too large to copy with every Options
+/// (PEM keys run to kilobytes), so the socket owns each version of it
+/// (SocketBase.wss_configs, freed with the socket, which outlives its
+/// sessions, listeners and engines) and Options copies point to it.
+/// Strings are NUL-terminated, as Mbed TLS wants them.
+pub const WssConfig = struct {
+    key_pem: [:0]u8 = @constCast(""),
+    cert_pem: [:0]u8 = @constCast(""),
+    trust_pem: [:0]u8 = @constCast(""),
+    hostname: [:0]u8 = @constCast(""),
+    trust_system: bool = false,
+
+    pub const Field = enum { key_pem, cert_pem, trust_pem, hostname };
+
+    /// No options set (never destroyed).
+    pub const none: WssConfig = .{};
+
+    /// A copy of `base` (or a default config) with `field` set to `value`.
+    pub fn withString(allocator: std.mem.Allocator, base: ?*const WssConfig, field: Field, value: []const u8) error{NoMem}!*WssConfig {
+        const self = try clone(allocator, base);
+        errdefer self.destroy(allocator);
+        const copy = allocator.dupeSentinel(u8, value, 0) catch return error.NoMem;
+        switch (field) {
+            inline else => |f| {
+                const old = @field(self, @tagName(f));
+                if (old.len > 0) allocator.free(old);
+                @field(self, @tagName(f)) = copy;
+            },
+        }
+        return self;
+    }
+
+    pub fn clone(allocator: std.mem.Allocator, base: ?*const WssConfig) error{NoMem}!*WssConfig {
+        const self = allocator.create(WssConfig) catch return error.NoMem;
+        self.* = .{ .trust_system = if (base) |b| b.trust_system else false };
+        errdefer self.destroy(allocator);
+        if (base) |b| {
+            inline for (.{ "key_pem", "cert_pem", "trust_pem", "hostname" }) |name| {
+                if (@field(b, name).len > 0) @field(self, name) = allocator.dupeSentinel(u8, @field(b, name), 0) catch return error.NoMem;
+            }
+        }
+        return self;
+    }
+
+    pub fn destroy(self: *WssConfig, allocator: std.mem.Allocator) void {
+        inline for (.{ "key_pem", "cert_pem", "trust_pem", "hostname" }) |name| {
+            const s = @field(self, name);
+            if (s.len > 0) {
+                std.crypto.secureZero(u8, s);
+                allocator.free(s);
+            }
+        }
+        allocator.destroy(self);
+    }
+};
+
+/// Mechanism property for each ZMQ_METADATA entry.
+pub const Property = @import("../zmtp/mechanism.zig").Property;
+
 pub const Options = struct {
     sndhwm: i32 = 1000,
     rcvhwm: i32 = 1000,
@@ -102,6 +169,36 @@ pub const Options = struct {
     raw_notify: bool = true,
     /// ZMQ_ROUTER_NOTIFY flags.
     router_notify: i32 = 0,
+    /// ZMQ_HELLO_MSG: sent to each new peer (types with can_send_hello_msg).
+    hello_msg: [max_notify_msg]u8 = undefined,
+    hello_msg_size: u8 = 0,
+    can_send_hello_msg: bool = false,
+    /// ZMQ_DISCONNECT_MSG: received from a peer that went away (types with
+    /// can_recv_disconnect_msg, on bound and inproc connections).
+    disconnect_msg: [max_notify_msg]u8 = undefined,
+    disconnect_msg_size: u8 = 0,
+    can_recv_disconnect_msg: bool = false,
+    /// ZMQ_HICCUP_MSG: received when a connection is re-established (types
+    /// with can_recv_hiccup_msg, on connecting sessions).
+    hiccup_msg: [max_notify_msg]u8 = undefined,
+    hiccup_msg_size: u8 = 0,
+    can_recv_hiccup_msg: bool = false,
+    /// ZMQ_METADATA "X-name:value" entries, sent in the ZMTP handshake.
+    /// Packed as [name len : u8] [name] [value len : u16] [value].
+    app_metadata: [max_app_metadata]u8 = undefined,
+    app_metadata_len: u16 = 0,
+    /// ZMQ_SOCKS_PROXY "host:port" (libzmq: unbounded), and the
+    /// ZMQ_SOCKS_USERNAME / ZMQ_SOCKS_PASSWORD for its basic auth.
+    socks_proxy: [256]u8 = undefined,
+    socks_proxy_size: u16 = 0,
+    socks_username: [255]u8 = undefined,
+    socks_username_size: u8 = 0,
+    socks_password: [255]u8 = undefined,
+    socks_password_size: u8 = 0,
+    /// ZMQ_WSS_*: owned by the socket (see WssConfig).
+    wss: ?*const WssConfig = null,
+    /// ZMQ_BUSY_POLL: SO_BUSY_POLL on outgoing TCP sockets (Linux).
+    busy_poll: i32 = 0,
     /// ZMQ_TCP_ACCEPT_FILTER: peers allowed to connect (none = everyone).
     tcp_accept_filters: [max_accept_filters]TcpAddressMask = undefined,
     tcp_accept_filter_count: u8 = 0,
@@ -122,6 +219,79 @@ pub const Options = struct {
     pub fn wipeSecrets(self: *Options) void {
         std.crypto.secureZero(u8, &self.curve_secret_key);
         std.crypto.secureZero(u8, &self.plain_password);
+    }
+
+    pub fn socksProxy(self: *const Options) []const u8 {
+        return self.socks_proxy[0..self.socks_proxy_size];
+    }
+
+    pub fn socksUsername(self: *const Options) []const u8 {
+        return self.socks_username[0..self.socks_username_size];
+    }
+
+    pub fn socksPassword(self: *const Options) []const u8 {
+        return self.socks_password[0..self.socks_password_size];
+    }
+
+    pub fn helloMsg(self: *const Options) []const u8 {
+        return self.hello_msg[0..self.hello_msg_size];
+    }
+
+    pub fn disconnectMsg(self: *const Options) []const u8 {
+        return self.disconnect_msg[0..self.disconnect_msg_size];
+    }
+
+    pub fn hiccupMsg(self: *const Options) []const u8 {
+        return self.hiccup_msg[0..self.hiccup_msg_size];
+    }
+
+    /// The ZMQ_METADATA entries, in `buf` (the mechanism sorts them).
+    pub fn appMetadata(self: *const Options, buf: *[max_app_metadata / 3]Property) []Property {
+        var n: usize = 0;
+        var it = self.appMetadataIterator();
+        while (it.next()) |p| : (n += 1) buf[n] = p;
+        return buf[0..n];
+    }
+
+    const AppMetadataIterator = struct {
+        bytes: []const u8,
+
+        fn next(self: *AppMetadataIterator) ?Property {
+            if (self.bytes.len == 0) return null;
+            const name_len = self.bytes[0];
+            const name = self.bytes[1..][0..name_len];
+            const rest = self.bytes[1 + name_len ..];
+            const value_len = std.mem.readInt(u16, rest[0..2], .little);
+            const value = rest[2..][0..value_len];
+            self.bytes = rest[2 + value_len ..];
+            return .{ .name = name, .value = value };
+        }
+    };
+
+    fn appMetadataIterator(self: *const Options) AppMetadataIterator {
+        return .{ .bytes = self.app_metadata[0..self.app_metadata_len] };
+    }
+
+    /// ZMQ_METADATA: "X-name:value". As in libzmq's std::map::insert, a
+    /// name already set keeps its first value.
+    fn addAppMetadata(self: *Options, entry: []const u8) err.Error!void {
+        const colon = std.mem.indexOfScalar(u8, entry, ':') orelse return error.Inval;
+        if (colon == 0 or colon == entry.len - 1) return error.Inval;
+        const name = entry[0..colon];
+        const value = entry[colon + 1 ..];
+        if (!std.mem.startsWith(u8, name, "X-") or name.len > 255) return error.Inval;
+        var it = self.appMetadataIterator();
+        while (it.next()) |p| {
+            if (std.mem.eql(u8, p.name, name)) return;
+        }
+        const size = 1 + name.len + 2 + value.len;
+        if (size > max_app_metadata - self.app_metadata_len) return error.NoMem;
+        const buf = self.app_metadata[self.app_metadata_len..][0..size];
+        buf[0] = @intCast(name.len);
+        @memcpy(buf[1..][0..name.len], name);
+        std.mem.writeInt(u16, buf[1 + name.len ..][0..2], @intCast(value.len), .little);
+        @memcpy(buf[3 + name.len ..], value);
+        self.app_metadata_len += @intCast(size);
     }
 
     pub fn boundDevice(self: *const Options) []const u8 {
@@ -242,6 +412,23 @@ pub const Options = struct {
             },
             c.ZMQ_IN_BATCH_SIZE => self.in_batch_size = try positive(int),
             c.ZMQ_OUT_BATCH_SIZE => self.out_batch_size = try positive(int),
+            c.ZMQ_HELLO_MSG => self.hello_msg_size = try setBytes(&self.hello_msg, optval),
+            c.ZMQ_DISCONNECT_MSG => self.disconnect_msg_size = try setBytes(&self.disconnect_msg, optval),
+            c.ZMQ_HICCUP_MSG => self.hiccup_msg_size = try setBytes(&self.hiccup_msg, optval),
+            c.ZMQ_METADATA => {
+                // libzmq takes an int-sized value as an int, which this isn't.
+                if (optval.len == 0 or int != null) return error.Inval;
+                try self.addAppMetadata(optval);
+            },
+            c.ZMQ_BUSY_POLL => self.busy_poll = int orelse return error.Inval,
+            // Empty clears (the C API rejects a non-NULL empty proxy).
+            c.ZMQ_SOCKS_PROXY => {
+                if (optval.len > self.socks_proxy.len) return error.Inval;
+                @memcpy(self.socks_proxy[0..optval.len], optval);
+                self.socks_proxy_size = @intCast(optval.len);
+            },
+            c.ZMQ_SOCKS_USERNAME => self.socks_username_size = try setBytes(&self.socks_username, optval),
+            c.ZMQ_SOCKS_PASSWORD => self.socks_password_size = try setBytes(&self.socks_password, optval),
             else => return error.Inval,
         }
     }
@@ -332,10 +519,22 @@ pub const Options = struct {
             c.ZMQ_LOOPBACK_FASTPATH => return putInt(optval, optvallen, @intFromBool(self.loopback_fastpath)),
             c.ZMQ_IN_BATCH_SIZE => return putInt(optval, optvallen, self.in_batch_size),
             c.ZMQ_OUT_BATCH_SIZE => return putInt(optval, optvallen, self.out_batch_size),
+            c.ZMQ_ROUTER_NOTIFY => return putInt(optval, optvallen, self.router_notify),
+            c.ZMQ_BUSY_POLL => return putInt(optval, optvallen, self.busy_poll),
+            c.ZMQ_SOCKS_PROXY => return putString(optval, optvallen, self.socksProxy()),
+            c.ZMQ_SOCKS_USERNAME => return putString(optval, optvallen, self.socksUsername()),
+            c.ZMQ_SOCKS_PASSWORD => return putString(optval, optvallen, self.socksPassword()),
             else => return error.Inval,
         }
     }
 };
+
+/// Copies a ZMQ_HELLO_MSG-style value (empty clears it); returns its size.
+fn setBytes(buf: *[max_notify_msg]u8, value: []const u8) err.Error!u8 {
+    if (value.len > buf.len) return error.Inval;
+    @memcpy(buf[0..value.len], value);
+    return @intCast(value.len);
+}
 
 fn nonNegative(v: ?i32) err.Error!i32 {
     const x = v orelse return error.Inval;

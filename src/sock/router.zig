@@ -56,6 +56,8 @@ pub const Router = struct {
     pub fn initOptions(_: *Router, options: *Options) void {
         options.recv_routing_id = true;
         options.raw_socket = false;
+        options.can_send_hello_msg = true;
+        options.can_recv_disconnect_msg = true;
     }
 
     pub fn deinit(self: *Router, allocator: std.mem.Allocator) void {
@@ -69,6 +71,13 @@ pub const Router = struct {
     }
 
     pub fn xsetsockopt(self: *Router, s: *SocketBase, option: c_int, optval: []const u8) err.Error!bool {
+        if (option == c.ZMQ_ROUTER_NOTIFY) {
+            if (optval.len != @sizeOf(c_int)) return error.Inval;
+            const v = std.mem.bytesToValue(c_int, optval[0..@sizeOf(c_int)]);
+            if (v < 0 or v > c.ZMQ_NOTIFY_CONNECT | c.ZMQ_NOTIFY_DISCONNECT) return error.Inval;
+            s.own.options.router_notify = v;
+            return true;
+        }
         if (option == c.ZMQ_CONNECT_ROUTING_ID) {
             if (optval.len == 0) return error.Inval;
             self.connect_routing_id.clearRetainingCapacity();

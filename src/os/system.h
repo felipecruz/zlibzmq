@@ -27,4 +27,5 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
+#include <linux/vm_sockets.h>
 #endif

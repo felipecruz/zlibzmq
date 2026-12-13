@@ -13,12 +13,14 @@ const conformance_tests = [_][]const u8{
     "test_conflate",
     "test_connect_resolve",
     "test_connect_rid",
+    "test_ctx_destroy",
     "test_ctx_options",
     "test_diffserv",
     "test_disconnect_inproc",
     "test_filter_ipc",
     "test_fork",
     "test_getsockopt_memset",
+    "test_heartbeats",
     "test_hwm",
     "test_hwm_pubsub",
     "test_immediate",
@@ -31,6 +33,7 @@ const conformance_tests = [_][]const u8{
     "test_many_sockets",
     "test_metadata",
     "test_mock_pub_sub",
+    "test_monitor",
     "test_msg_ffn",
     "test_msg_flags",
     "test_pair_inproc",
@@ -64,6 +67,7 @@ const conformance_tests = [_][]const u8{
     "test_setsockopt",
     "test_shutdown_stress",
     "test_socket_null",
+    "test_socks",
     "test_sockopt_hwm",
     "test_sodium",
     "test_spec_dealer",
@@ -84,6 +88,8 @@ const conformance_tests = [_][]const u8{
     "test_timeo",
     "test_timers",
     "test_unbind_wildcard",
+    "test_use_fd",
+    "test_ws_transport",
     "test_xpub_manual",
     "test_xpub_nodrop",
     "test_xpub_topic",
@@ -92,23 +98,26 @@ const conformance_tests = [_][]const u8{
     "test_zmq_poll_fd",
 };
 
-/// Expected to pass only without -Ddraft=true: the draft build compiles in
-/// subtests of features not ported yet (CLIENT/SERVER/GATHER/SCATTER for
-/// test_heartbeats, test_use_fd and test_ctx_destroy; pipe stats for
-/// test_monitor).
-const conformance_tests_stable_only = [_][]const u8{
-    "test_ctx_destroy",
-    "test_heartbeats",
-    "test_monitor",
-    "test_use_fd",
-};
-
 /// Expected to pass only with -Ddraft=true: tests of draft APIs that the
-/// stable build compiles out. test_poller is not here yet: it passes all
-/// but its CLIENT/SERVER subtests.
+/// stable build compiles out.
 const conformance_tests_draft_only = [_][]const u8{
+    "test_app_meta",
+    "test_busy_poll",
+    "test_channel",
+    "test_client_server",
+    "test_dgram",
+    "test_disconnect_msg",
+    "test_hello_msg",
+    "test_hiccup_msg",
     "test_msg_init",
+    "test_peer",
+    "test_peer_disconnect",
+    "test_poller",
     "test_pubsub_topics_count",
+    "test_radio_dish",
+    "test_router_notify",
+    "test_scatter_gather",
+    "test_thread_safe",
     "test_xpub_manual_last_value",
     "test_xsub_verbose",
     "test_zmq_ppoll_fd",
@@ -116,17 +125,18 @@ const conformance_tests_draft_only = [_][]const u8{
 };
 
 /// Upstream fuzz tests run by `zig build fuzz`. Built without a fuzzing
-/// engine they replay a corpus (see fuzz/corpus.c). The CURVE and WS
-/// fuzzers wait for Phase 5 and 6.
+/// engine they replay a corpus (see fuzz/corpus.c).
 const fuzz_tests = [_][]const u8{
     "test_bind_curve_fuzzer",
     "test_bind_fuzzer",
     "test_bind_null_fuzzer",
     "test_bind_stream_fuzzer",
+    "test_bind_ws_fuzzer",
     "test_connect_curve_fuzzer",
     "test_connect_fuzzer",
     "test_connect_null_fuzzer",
     "test_connect_stream_fuzzer",
+    "test_connect_ws_fuzzer",
     "test_socket_options_fuzzer",
     "test_z85_decode_fuzzer",
 };
@@ -140,6 +150,9 @@ const conformance_tests_libsodium = [_][]const u8{
 /// Linux only: abstract-namespace IPC (upstream marks it XFAIL elsewhere).
 const conformance_tests_linux_only = [_][]const u8{
     "test_abstract_ipc",
+    // Skipped (IGNORE) where /dev/vsock has no local CID.
+    "test_pair_vsock",
+    "test_reqrep_vsock",
 };
 
 /// Skipped under -Dtsan=true: ThreadSanitizer can't start threads after a
@@ -148,23 +161,141 @@ const conformance_tests_no_tsan = [_][]const u8{
     "test_fork",
 };
 
-/// Skipped under -Dtsan=true on macOS: test_blocking in test_hwm_pubsub needs
-/// the sender to get SNDHWM (2000) messages ahead of the reads it has been
-/// told about, which arrive once per 1 ms command-throttle window. A Debug
-/// TSan build on Apple silicon sends ~500 messages per window, so it never
-/// blocks. It passes without TSan and under TSan on Linux.
-const conformance_tests_no_tsan_macos = [_][]const u8{
+/// Skipped under -Dtsan=true: test_blocking in test_hwm_pubsub needs the
+/// sender to get SNDHWM (2000) messages ahead of the reads it has been told
+/// about, which arrive once per 1 ms command-throttle window. A Debug TSan
+/// build on Apple silicon sends ~500 messages per window, so it never blocks;
+/// on Linux runners it is borderline and fails now and then.
+const conformance_tests_no_tsan_timing = [_][]const u8{
     "test_hwm_pubsub",
 };
 
 /// Skipped under -Dvalgrind=true and -Dcoverage=true: test_many_sockets is
 /// too slow there for upstream's 60 s alarm, and test_hwm_pubsub's blocking
 /// case needs the sender to get far ahead of the receiver's thread (see
-/// conformance_tests_no_tsan_macos), which Valgrind's one-thread-at-a-time
-/// scheduling doesn't reliably allow.
+/// conformance_tests_no_tsan_timing), which Valgrind's one-thread-at-a-time
+/// scheduling doesn't reliably allow. test_proxy gives its client and
+/// worker threads fixed 500 ms windows to start, stop and terminate; under
+/// Valgrind on CI's x86_64 runners that is sometimes too short, the test
+/// aborts before joining them, and the thread handles show up as leaks
+/// (clean when it completes: 5/5 locally, and on rerun).
 const conformance_tests_too_slow_instrumented = [_][]const u8{
     "test_hwm_pubsub",
     "test_many_sockets",
+    "test_proxy",
+};
+
+/// Mbed TLS 3.6 (library/), compiled into libzmq with -Dwss=true.
+const mbedtls_sources = [_][]const u8{
+    "aes.c",
+    "aesce.c",
+    "aesni.c",
+    "aria.c",
+    "asn1parse.c",
+    "asn1write.c",
+    "base64.c",
+    "bignum_core.c",
+    "bignum_mod_raw.c",
+    "bignum_mod.c",
+    "bignum.c",
+    "block_cipher.c",
+    "camellia.c",
+    "ccm.c",
+    "chacha20.c",
+    "chachapoly.c",
+    "cipher_wrap.c",
+    "cipher.c",
+    "cmac.c",
+    "constant_time.c",
+    "ctr_drbg.c",
+    "debug.c",
+    "des.c",
+    "dhm.c",
+    "ecdh.c",
+    "ecdsa.c",
+    "ecjpake.c",
+    "ecp_curves_new.c",
+    "ecp_curves.c",
+    "ecp.c",
+    "entropy_poll.c",
+    "entropy.c",
+    "error.c",
+    "gcm.c",
+    "hkdf.c",
+    "hmac_drbg.c",
+    "lmots.c",
+    "lms.c",
+    "md.c",
+    "md5.c",
+    "memory_buffer_alloc.c",
+    "mps_reader.c",
+    "mps_trace.c",
+    "net_sockets.c",
+    "nist_kw.c",
+    "oid.c",
+    "padlock.c",
+    "pem.c",
+    "pk_ecc.c",
+    "pk_wrap.c",
+    "pk.c",
+    "pkcs12.c",
+    "pkcs5.c",
+    "pkcs7.c",
+    "pkparse.c",
+    "pkwrite.c",
+    "platform_util.c",
+    "platform.c",
+    "poly1305.c",
+    "psa_crypto_aead.c",
+    "psa_crypto_cipher.c",
+    "psa_crypto_client.c",
+    "psa_crypto_driver_wrappers_no_static.c",
+    "psa_crypto_ecp.c",
+    "psa_crypto_ffdh.c",
+    "psa_crypto_hash.c",
+    "psa_crypto_mac.c",
+    "psa_crypto_pake.c",
+    "psa_crypto_random.c",
+    "psa_crypto_rsa.c",
+    "psa_crypto_se.c",
+    "psa_crypto_slot_management.c",
+    "psa_crypto_storage.c",
+    "psa_crypto.c",
+    "psa_its_file.c",
+    "psa_util.c",
+    "ripemd160.c",
+    "rsa_alt_helpers.c",
+    "rsa.c",
+    "sha1.c",
+    "sha256.c",
+    "sha3.c",
+    "sha512.c",
+    "ssl_cache.c",
+    "ssl_ciphersuites.c",
+    "ssl_client.c",
+    "ssl_cookie.c",
+    "ssl_debug_helpers_generated.c",
+    "ssl_msg.c",
+    "ssl_ticket.c",
+    "ssl_tls.c",
+    "ssl_tls12_client.c",
+    "ssl_tls12_server.c",
+    "ssl_tls13_client.c",
+    "ssl_tls13_generic.c",
+    "ssl_tls13_keys.c",
+    "ssl_tls13_server.c",
+    "threading.c",
+    "timing.c",
+    "version_features.c",
+    "version.c",
+    "x509_create.c",
+    "x509_crl.c",
+    "x509_crt.c",
+    "x509_csr.c",
+    "x509.c",
+    "x509write_crt.c",
+    "x509write_csr.c",
+    "x509write.c",
 };
 
 pub fn build(b: *std.Build) void {
@@ -185,6 +316,7 @@ pub fn build(b: *std.Build) void {
         query.cpu_model = .baseline;
         break :q query;
     }) else native_target;
+    const wss = b.option(bool, "wss", "Build the wss:// transport, with Mbed TLS compiled in (fetched on demand)") orelse false;
     const single_test = b.option([]const u8, "ct", "Build and run a single upstream conformance test, e.g. -Dct=test_pair_inproc");
 
     switch (target.result.os.tag) {
@@ -210,6 +342,7 @@ pub fn build(b: *std.Build) void {
 
     const options = b.addOptions();
     options.addOption(bool, "draft", draft);
+    options.addOption(bool, "wss", wss);
 
     const core = b.addModule("zmq", .{
         .root_source_file = b.path("src/root.zig"),
@@ -223,6 +356,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = options.createModule() },
         },
     });
+    if (wss) addMbedTls(b, core, target, optimize);
 
     const c_api = b.createModule(.{
         .root_source_file = b.path("src/c_api.zig"),
@@ -254,17 +388,18 @@ pub fn build(b: *std.Build) void {
 
     // Upstream libzmq C++ tests linked against zlibzmq.
     const conformance_step = b.step("conformance", "Run upstream libzmq tests expected to pass");
-    var ct = Conformance{ .b = b, .target = target, .optimize = optimize, .lib = static_lib, .libzmq_dir = libzmq_dir, .draft = draft, .tsan = tsan, .runner = runner, .scratch = b.tmpPath() };
+    var ct = Conformance{ .b = b, .target = target, .optimize = optimize, .lib = static_lib, .libzmq_dir = libzmq_dir, .draft = draft, .wss = wss, .tsan = tsan, .runner = runner, .scratch = b.tmpPath() };
     for (conformance_tests) |name| {
         if (tsan and isOneOf(name, &conformance_tests_no_tsan)) continue;
         if (runner != .native and isOneOf(name, &conformance_tests_too_slow_instrumented)) continue;
-        if (tsan and target.result.os.tag == .macos and isOneOf(name, &conformance_tests_no_tsan_macos)) continue;
+        if (tsan and isOneOf(name, &conformance_tests_no_tsan_timing)) continue;
         conformance_step.dependOn(ct.run(name));
     }
-    if (!draft) for (conformance_tests_stable_only) |name| conformance_step.dependOn(ct.run(name));
     if (draft) for (conformance_tests_draft_only) |name| conformance_step.dependOn(ct.run(name));
     if (target.result.os.tag == .linux) for (conformance_tests_linux_only) |name| conformance_step.dependOn(ct.run(name));
     if (libsodium) for (conformance_tests_libsodium) |name| conformance_step.dependOn(ct.run(name));
+    // Its WSS options are draft API.
+    if (wss and draft) conformance_step.dependOn(ct.run("test_wss_transport"));
     if (single_test) |name| {
         // A fresh chain, so `-Dct` runs only that test.
         var one = ct;
@@ -308,11 +443,30 @@ pub fn build(b: *std.Build) void {
     reqrep_mod.addCSourceFile(.{ .file = b.path("examples/reqrep.c"), .flags = &.{"-std=c99"} });
     reqrep_mod.addIncludePath(b.path("include"));
     reqrep_mod.linkLibrary(shared_lib);
+    reqrep_mod.addRPathSpecial(if (target.result.os.tag == .macos) "@executable_path/../lib" else "$ORIGIN/../lib");
     const reqrep = b.addExecutable(.{ .name = "reqrep", .root_module = reqrep_mod });
     b.installArtifact(reqrep);
     const run_reqrep = b.addRunArtifact(reqrep);
     run_reqrep.addPassthruArgs();
     b.step("example-reqrep", "Run the C REQ/REP example (args: -- [endpoint] [round-trips])").dependOn(&run_reqrep.step);
+
+    // examples/wss-browser: a wss:// publisher for the browser page.
+    const wss_step = b.step("example-wss", "Run the wss:// publisher for examples/wss-browser (needs -Dwss=true; args: -- [cert.pem] [key.pem] [endpoint])");
+    if (wss) {
+        const wss_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        wss_mod.addCSourceFile(.{ .file = b.path("examples/wss-browser/server.c"), .flags = &.{"-std=c99"} });
+        wss_mod.addIncludePath(b.path("include"));
+        wss_mod.linkLibrary(shared_lib);
+        // Installed next to zig-out/lib: find libzmq there.
+        wss_mod.addRPathSpecial(if (target.result.os.tag == .macos) "@executable_path/../lib" else "$ORIGIN/../lib");
+        const wss_server = b.addExecutable(.{ .name = "wss-server", .root_module = wss_mod });
+        b.installArtifact(wss_server);
+        const run_wss = b.addRunArtifact(wss_server);
+        run_wss.addPassthruArgs();
+        wss_step.dependOn(&run_wss.step);
+    } else {
+        wss_step.dependOn(&b.addFail("example-wss needs the wss:// transport: add -Dwss=true").step);
+    }
 
     // Wire interop with the reference C libzmq: interop/interop.c built once
     // per implementation; the zlibzmq build drives the matrix and spawns the
@@ -321,6 +475,10 @@ pub fn build(b: *std.Build) void {
         if (target.result.os.tag == .macos) @as(?[]const u8, "/opt/homebrew") else null;
     const interop_self = interopExe(b, target, optimize, "zlibzmq");
     interop_self.root_module.linkLibrary(static_lib);
+    // The draft functions are found with dlsym(RTLD_DEFAULT): export the
+    // statically linked library's symbols (macOS does anyway; Linux needs
+    // -rdynamic, without which the draft scenarios were skipped).
+    interop_self.rdynamic = true;
     const interop_ref = interopExe(b, target, optimize, "libzmq");
     if (ref_prefix) |prefix| {
         interop_ref.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
@@ -416,6 +574,29 @@ const TestRunner = union(enum) {
     }
 };
 
+/// Compiles Mbed TLS into `mod` and gives it the translated API as the
+/// "mbedtls" import (src/tls/mbedtls.h).
+fn addMbedTls(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const dep = b.lazyDependency("mbedtls", .{}) orelse return;
+    const user_config = "-DMBEDTLS_USER_CONFIG_FILE=\"mbedtls_user_config.h\"";
+    mod.addIncludePath(dep.path("include"));
+    mod.addIncludePath(b.path("src/tls"));
+    mod.addCSourceFiles(.{
+        .root = dep.path("library"),
+        .files = &mbedtls_sources,
+        .flags = &.{ "-std=c99", user_config },
+    });
+    const api = b.addTranslateC(.{
+        .root_source_file = b.path("src/tls/mbedtls.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    api.addIncludePath(dep.path("include"));
+    api.addIncludePath(b.path("src/tls"));
+    api.defineCMacro("MBEDTLS_USER_CONFIG_FILE", "\"mbedtls_user_config.h\"");
+    mod.addImport("mbedtls", api.createModule());
+}
+
 fn isOneOf(name: []const u8, names: []const []const u8) bool {
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
@@ -428,6 +609,8 @@ const Conformance = struct {
     lib: *std.Build.Step.Compile,
     libzmq_dir: []const u8,
     draft: bool,
+    /// -Dwss=true: tells the tests ZMQ_HAVE_WSS.
+    wss: bool = false,
     tsan: bool,
     runner: TestRunner = .native,
     /// Working directory for test runs: upstream's make_random_ipc_endpoint
@@ -460,6 +643,7 @@ const Conformance = struct {
         mod.addCMacro("UNITY_USE_COMMAND_LINE_ARGS", "1");
         mod.addCMacro("UNITY_EXCLUDE_FLOAT", "1");
         if (self.draft) mod.addCMacro("ZMQ_BUILD_DRAFT_API", "1");
+        if (self.wss) mod.addCMacro("ZMQ_HAVE_WSS", "1");
         mod.addIncludePath(b.path("conformance"));
         mod.addIncludePath(upstream.path(b, "external/unity"));
         mod.addCSourceFile(.{ .file = upstream.path(b, "external/unity/unity.c"), .flags = &.{"-std=c99"} });

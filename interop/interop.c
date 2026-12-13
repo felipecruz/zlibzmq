@@ -16,6 +16,11 @@
  * Only the public API is used. Every side checks payloads byte by byte, the
  * frame boundaries and MORE flags, and the Socket-Type property the peer
  * announced in its ZMTP handshake.
+ *
+ * Transports: tcp, ipc and tcp6, plus ws and wss when both libraries have
+ * them (zmq_has "WS"/"WSS"; wss uses the self-signed localhost certificate
+ * below), and udp for the RADIO/DISH and DGRAM scenarios. UDP has no
+ * connection, so the driver picks free ports itself.
  */
 
 #define _GNU_SOURCE
@@ -41,6 +46,65 @@
 #ifndef INTEROP_IMPL
 #error "build with -DINTEROP_IMPL=\"<implementation name>\""
 #endif
+
+/* Draft socket types; a stable zmq.h leaves them out. libzmq 4.3 creates
+ * them in every build, but only a draft build accepts them in the ZMTP
+ * handshake, so their scenarios need draft builds on both sides. */
+#ifndef ZMQ_SERVER
+#define ZMQ_SERVER 12
+#define ZMQ_CLIENT 13
+#define ZMQ_RADIO 14
+#define ZMQ_DISH 15
+#define ZMQ_GATHER 16
+#define ZMQ_SCATTER 17
+#define ZMQ_DGRAM 18
+#define ZMQ_PEER 19
+#define ZMQ_CHANNEL 20
+#endif
+#ifndef ZMQ_WSS_KEY_PEM
+#define ZMQ_WSS_KEY_PEM 103
+#define ZMQ_WSS_CERT_PEM 104
+#define ZMQ_WSS_TRUST_PEM 105
+#define ZMQ_WSS_HOSTNAME 106
+#endif
+
+/* A self-signed P-256 certificate for localhost (and 127.0.0.1), valid
+ * until 2126, and its key, for the wss transport. */
+static const char wss_cert[] =
+  "-----BEGIN CERTIFICATE-----\n"
+  "MIIBezCCASCgAwIBAgIUOmEplmT7SA0hepP5GuJwbttdEEQwCgYIKoZIzj0EAwIw\n"
+  "FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxMzAxMDY0MVoYDzIxMjYxMTE5\n"
+  "MDEwNjQxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\n"
+  "PQMBBwNCAAR6/Cpn/RrROWsPDo8BZKpEtw9JHmqoOPWtr3vgJMtpdlVowfQRcUfJ\n"
+  "+orl0jfmShb9N5d9iGrqrqZq2h7bLVHho04wTDAdBgNVHQ4EFgQUWUjWewdNBQ2f\n"
+  "YPAq79r9KyxMbmUwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv\n"
+  "c3SHBH8AAAEwCgYIKoZIzj0EAwIDSQAwRgIhAKuuAQbkU3b5xj4MOG8hd0/t1Sij\n"
+  "HgvIwa2QTmZpQEGBAiEAo0RcjnrMM5pSgRGIYT1rHKhzpnXMgsAPuwhXbnYicS4=\n"
+  "-----END CERTIFICATE-----\n";
+static const char wss_key[] =
+  "-----BEGIN PRIVATE KEY-----\n"
+  "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQghIu6CE1/HJSu48Ix\n"
+  "sWFr/WA+aa+o4FlnYyt92CZ3UU2hRANCAAR6/Cpn/RrROWsPDo8BZKpEtw9JHmqo\n"
+  "OPWtr3vgJMtpdlVowfQRcUfJ+orl0jfmShb9N5d9iGrqrqZq2h7bLVHh\n"
+  "-----END PRIVATE KEY-----\n";
+
+/* Draft functions, looked up at run time: a stable libzmq build does not
+ * export them. Their presence also tells a draft build, which the draft
+ * socket type scenarios need (they are skipped otherwise). */
+typedef int (*msg_set_routing_id_fn) (zmq_msg_t *, uint32_t);
+typedef uint32_t (*msg_routing_id_fn) (zmq_msg_t *);
+typedef uint32_t (*connect_peer_fn) (void *, const char *);
+typedef int (*join_fn) (void *, const char *);
+typedef int (*msg_set_group_fn) (zmq_msg_t *, const char *);
+typedef const char *(*msg_group_fn) (zmq_msg_t *);
+static const char *const draft_functions[] = {
+  "zmq_msg_set_routing_id", "zmq_msg_routing_id", "zmq_connect_peer",
+  "zmq_join", "zmq_msg_set_group", "zmq_msg_group"};
+
+static void *draft_function (const char *name)
+{
+    return dlsym (RTLD_DEFAULT, name);
+}
 
 extern char **environ;
 
@@ -266,7 +330,10 @@ typedef struct
     const char *peer; /* the peer's Socket-Type */
     int has_zap;      /* a ZAP handler thread runs in ctx */
     pthread_t zap;
-    void *mon; /* monitor opened by setup, before bind/connect */
+    void *mon;        /* monitor opened by setup, before bind/connect */
+    uint32_t peer_id; /* PEER: routing id from zmq_connect_peer, or 0 */
+    int connected;    /* this side connected (DGRAM: bound its own port) */
+    char peer_addr[64]; /* DGRAM: "127.0.0.1:port" of the binding side */
 } side_t;
 
 typedef struct
@@ -275,6 +342,10 @@ typedef struct
     int type[2]; /* socket types of roles A and B */
     void (*setup) (side_t *, int role);
     void (*run) (side_t *, int role);
+    int needs_draft_build;
+    /* Runs over udp only, binding the role given here (0 or 1), or -1 for
+     * either (DGRAM: both sides bind). */
+    int udp_binder;
 } scenario_t;
 
 /* Request/reply style exchange: role A sends sizes[i] with seed i, B echoes
@@ -501,6 +572,143 @@ static void run_pubsub (side_t *x, int role)
             first = from_xpub ? 0 : seq;
         if (seq != first + n)
             die ("message %s out of order, expected T%u", buf, first + n);
+    }
+}
+
+/* RADIO/DISH: like PUB/SUB, with groups. The dish joins a group too long
+ * to fit inside a message (more than 14 bytes); the radio also sends to a
+ * group nobody joined. */
+#define DISH_GROUP "interop-group-name-longer-than-14"
+
+static void setup_dish (side_t *x, int role)
+{
+    join_fn join = (join_fn) draft_function ("zmq_join");
+    if (role == 1 && join (x->s, DISH_GROUP) == -1)
+        die ("join");
+}
+
+static void radio_send (void *s, const char *group, const char *text)
+{
+    msg_set_group_fn set_group =
+      (msg_set_group_fn) draft_function ("zmq_msg_set_group");
+    zmq_msg_t msg;
+    if (zmq_msg_init_size (&msg, strlen (text)) == -1)
+        die ("msg_init_size");
+    memcpy (zmq_msg_data (&msg), text, strlen (text));
+    if (set_group (&msg, group) == -1)
+        die ("msg_set_group");
+    if (zmq_msg_send (&msg, s, 0) == -1)
+        die ("send to group %s", group);
+}
+
+static void run_radio_dish (side_t *x, int role)
+{
+    if (role == 0) {
+        void *mon = monitor_open (x->ctx, x->s, ZMQ_EVENT_DISCONNECTED);
+        const int64_t deadline = now_ms () + 10000;
+        for (unsigned seq = 0; monitor_poll (mon) != ZMQ_EVENT_DISCONNECTED;
+             seq++) {
+            if (now_ms () > deadline)
+                die ("dish never disconnected");
+            char buf[16];
+            snprintf (buf, sizeof buf, "X%u", seq);
+            radio_send (x->s, "other", buf);
+            snprintf (buf, sizeof buf, "T%u", seq);
+            radio_send (x->s, DISH_GROUP, buf);
+            msleep (2);
+        }
+        monitor_close (x->s, mon);
+        return;
+    }
+
+    msg_group_fn group = (msg_group_fn) draft_function ("zmq_msg_group");
+    unsigned first = 0;
+    for (unsigned n = 0; n < SUB_COUNT; n++) {
+        zmq_msg_t msg;
+        recv_frame (x->s, &msg, 0, x->peer);
+        if (strcmp (group (&msg), DISH_GROUP) != 0)
+            die ("message of group %s, expected %s", group (&msg), DISH_GROUP);
+        char buf[16] = {0};
+        const size_t size = zmq_msg_size (&msg);
+        memcpy (buf, zmq_msg_data (&msg), size < 15 ? size : 15);
+        zmq_msg_close (&msg);
+        if (buf[0] != 'T')
+            die ("received message %s of a group not joined", buf);
+        const unsigned seq = (unsigned) strtoul (buf + 1, NULL, 10);
+        if (n == 0)
+            first = seq;
+        if (seq != first + n)
+            die ("message %s out of order, expected T%u", buf, first + n);
+    }
+}
+
+/* RADIO/DISH over UDP: no connection and no delivery guarantee, so the
+ * radio sends for a while instead of waiting for the dish to leave, and
+ * the dish accepts gaps (but not reordering or other groups). */
+static void run_radio_dish_udp (side_t *x, int role)
+{
+    if (role == 0) {
+        const int64_t until = now_ms () + 3000;
+        for (unsigned seq = 0; now_ms () < until; seq++) {
+            char buf[16];
+            snprintf (buf, sizeof buf, "X%u", seq);
+            radio_send (x->s, "other", buf);
+            snprintf (buf, sizeof buf, "T%u", seq);
+            radio_send (x->s, DISH_GROUP, buf);
+            msleep (5);
+        }
+        return;
+    }
+
+    msg_group_fn group = (msg_group_fn) draft_function ("zmq_msg_group");
+    long last = -1;
+    for (unsigned n = 0; n < SUB_COUNT; n++) {
+        zmq_msg_t msg;
+        recv_frame (x->s, &msg, 0, NULL);
+        if (strcmp (group (&msg), DISH_GROUP) != 0)
+            die ("message of group %s, expected %s", group (&msg), DISH_GROUP);
+        char buf[16] = {0};
+        const size_t size = zmq_msg_size (&msg);
+        memcpy (buf, zmq_msg_data (&msg), size < 15 ? size : 15);
+        zmq_msg_close (&msg);
+        if (buf[0] != 'T')
+            die ("received message %s of a group not joined", buf);
+        const long seq = strtol (buf + 1, NULL, 10);
+        if (seq <= last)
+            die ("message %s after T%ld", buf, last);
+        last = seq;
+    }
+}
+
+/* DGRAM: raw datagrams with an "ip:port" frame in front. The side that
+ * "connected" (bound its own port) sends each size to the binder, which
+ * echoes it to the address it came from. */
+static const size_t dgram_sizes[] = {1, 7, 254, 255, 256, 1000, 4096, 8000};
+#define NDGRAM (sizeof dgram_sizes / sizeof dgram_sizes[0])
+
+static void run_dgram (side_t *x, int role)
+{
+    (void) role;
+    if (x->connected) {
+        for (size_t i = 0; i < NDGRAM; i++) {
+            send_frame (x->s, x->peer_addr, strlen (x->peer_addr), ZMQ_SNDMORE);
+            send_payload (x->s, dgram_sizes[i], (unsigned) i, 0);
+            zmq_msg_t from;
+            recv_frame (x->s, &from, 1, NULL);
+            zmq_msg_close (&from);
+            expect_payload (x->s, dgram_sizes[i], (unsigned) i, 0, NULL);
+        }
+        return;
+    }
+    for (size_t i = 0; i < NDGRAM; i++) {
+        zmq_msg_t from, body;
+        recv_frame (x->s, &from, 1, NULL);
+        recv_frame (x->s, &body, 0, NULL);
+        if (zmq_msg_size (&body) != dgram_sizes[i])
+            die ("datagram of %zu bytes, expected %zu", zmq_msg_size (&body), dgram_sizes[i]);
+        /* Echo to the sender, address frame as received. */
+        if (zmq_msg_send (&from, x->s, ZMQ_SNDMORE) == -1 || zmq_msg_send (&body, x->s, 0) == -1)
+            die ("echo datagram");
     }
 }
 
@@ -824,6 +1032,75 @@ static void stream_expect (void *s, const char *text)
         die ("stream received %.*s, expected %s", (int) want, buf, text);
 }
 
+/* ------------------------------------------------------------------ */
+/* Draft socket types (single-part messages only)                       */
+
+static void send_payload_to (void *s, size_t size, unsigned seed, uint32_t id)
+{
+    zmq_msg_t msg;
+    if (zmq_msg_init_size (&msg, size) == -1)
+        die ("msg_init_size");
+    unsigned char *data = (unsigned char *) zmq_msg_data (&msg);
+    for (size_t i = 0; i < size; i++)
+        data[i] = pattern (i, seed);
+    msg_set_routing_id_fn set_id =
+      (msg_set_routing_id_fn) draft_function ("zmq_msg_set_routing_id");
+    if (set_id (&msg, id) == -1)
+        die ("msg_set_routing_id %u", id);
+    if (zmq_msg_send (&msg, s, 0) != (int) size)
+        die ("send payload %zu to %u", size, id);
+}
+
+/* Receives a payload and returns the routing id the message came with. */
+static uint32_t expect_payload_from (void *s, size_t size, unsigned seed, const char *peer_type)
+{
+    zmq_msg_t msg;
+    recv_frame (s, &msg, 0, peer_type);
+    msg_routing_id_fn get_id = (msg_routing_id_fn) draft_function ("zmq_msg_routing_id");
+    const uint32_t id = get_id (&msg);
+    if (id == 0)
+        die ("message without a routing id");
+    if (zmq_msg_size (&msg) != size)
+        die ("payload of %zu bytes, expected %zu", zmq_msg_size (&msg), size);
+    const unsigned char *data = (const unsigned char *) zmq_msg_data (&msg);
+    for (size_t i = 0; i < size; i++)
+        if (data[i] != pattern (i, seed))
+            die ("payload of %zu bytes differs at offset %zu", size, i);
+    zmq_msg_close (&msg);
+    return id;
+}
+
+/* CLIENT sends, SERVER replies to the routing id the request came with. */
+static void run_client_server (side_t *x, int role)
+{
+    for (unsigned i = 0; i < NSIZES; i++) {
+        if (role == 0) {
+            send_payload (x->s, sizes[i], i, 0);
+            expect_payload (x->s, sizes[i], i + 1, 0, x->peer);
+        } else {
+            const uint32_t id = expect_payload_from (x->s, sizes[i], i, x->peer);
+            send_payload_to (x->s, sizes[i], i + 1, id);
+        }
+    }
+}
+
+/* Two PEERs: the connecting one knows the other's routing id from
+ * zmq_connect_peer and speaks first; the binding one replies. */
+static void run_peer (side_t *x, int role)
+{
+    (void) role;
+    for (unsigned i = 0; i < NSIZES; i++) {
+        if (x->peer_id) {
+            send_payload_to (x->s, sizes[i], i, x->peer_id);
+            if (expect_payload_from (x->s, sizes[i], i + 1, x->peer) != x->peer_id)
+                die ("reply from another routing id");
+        } else {
+            const uint32_t id = expect_payload_from (x->s, sizes[i], i, x->peer);
+            send_payload_to (x->s, sizes[i], i + 1, id);
+        }
+    }
+}
+
 static void run_stream (side_t *x, int role)
 {
     zmq_msg_t id;
@@ -868,6 +1145,13 @@ static const scenario_t scenarios[] = {
   {"curve-xpub-sub", {ZMQ_XPUB, ZMQ_SUB}, setup_curve_xpub_sub, run_pubsub},
   {"curve-bad-server-key", {ZMQ_DEALER, ZMQ_ROUTER},
    setup_curve_bad_server_key, run_curve_bad_server_key},
+  {"client-server", {ZMQ_CLIENT, ZMQ_SERVER}, NULL, run_client_server, 1},
+  {"scatter-gather", {ZMQ_SCATTER, ZMQ_GATHER}, NULL, run_push_pull, 1},
+  {"channel", {ZMQ_CHANNEL, ZMQ_CHANNEL}, NULL, run_req_rep, 1},
+  {"peer", {ZMQ_PEER, ZMQ_PEER}, NULL, run_peer, 1},
+  {"radio-dish", {ZMQ_RADIO, ZMQ_DISH}, setup_dish, run_radio_dish, 1},
+  {"radio-dish-udp", {ZMQ_RADIO, ZMQ_DISH}, setup_dish, run_radio_dish_udp, 1, 1},
+  {"dgram", {ZMQ_DGRAM, ZMQ_DGRAM}, NULL, run_dgram, 1, -1},
 };
 #define NSCENARIOS (sizeof scenarios / sizeof scenarios[0])
 
@@ -886,6 +1170,15 @@ static const char *type_name (int type)
         case ZMQ_XPUB: return "XPUB";
         case ZMQ_XSUB: return "XSUB";
         case ZMQ_STREAM: return "STREAM";
+        case ZMQ_SERVER: return "SERVER";
+        case ZMQ_CLIENT: return "CLIENT";
+        case ZMQ_GATHER: return "GATHER";
+        case ZMQ_SCATTER: return "SCATTER";
+        case ZMQ_PEER: return "PEER";
+        case ZMQ_CHANNEL: return "CHANNEL";
+        case ZMQ_RADIO: return "RADIO";
+        case ZMQ_DGRAM: return "DGRAM";
+        case ZMQ_DISH: return "DISH";
         default: return "?";
     }
 }
@@ -896,6 +1189,25 @@ static const scenario_t *find_scenario (const char *name)
         if (strcmp (scenarios[i].name, name) == 0)
             return &scenarios[i];
     return NULL;
+}
+
+/* A UDP port nobody uses right now (UDP endpoints don't report the port
+ * a wildcard bind got). */
+static int free_udp_port (void)
+{
+    const int fd = socket (AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a;
+    memset (&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+    socklen_t len = sizeof a;
+    if (fd == -1 || bind (fd, (struct sockaddr *) &a, sizeof a) == -1
+        || getsockname (fd, (struct sockaddr *) &a, &len) == -1) {
+        perror ("free udp port");
+        exit (2);
+    }
+    close (fd);
+    return ntohs (a.sin_port);
 }
 
 static int run_side (const char *name,
@@ -920,17 +1232,38 @@ static int run_side (const char *name,
     x.s = zmq_socket (x.ctx, sc->type[role]);
     if (!x.s)
         die ("socket");
-    x.peer = sc->type[1 - role] == ZMQ_STREAM ? NULL
-                                               : type_name (sc->type[1 - role]);
+    /* No Socket-Type to check from raw or connectionless peers. */
+    x.peer = sc->type[1 - role] == ZMQ_STREAM || sc->udp_binder != 0
+               ? NULL
+               : type_name (sc->type[1 - role]);
     set_int (x.s, ZMQ_RCVTIMEO, 5000);
     set_int (x.s, ZMQ_SNDTIMEO, 5000);
     set_int (x.s, ZMQ_LINGER, 5000);
     if (strncmp (endpoint, "tcp://[", 7) == 0)
         set_int (x.s, ZMQ_IPV6, 1);
+    if (strncmp (endpoint, "wss://", 6) == 0) {
+        if (strcmp (mode, "bind") == 0) {
+            if (zmq_setsockopt (x.s, ZMQ_WSS_CERT_PEM, wss_cert, strlen (wss_cert)) == -1
+                || zmq_setsockopt (x.s, ZMQ_WSS_KEY_PEM, wss_key, strlen (wss_key)) == -1)
+                die ("wss certificate options");
+        } else if (zmq_setsockopt (x.s, ZMQ_WSS_TRUST_PEM, wss_cert, strlen (wss_cert)) == -1
+                   || zmq_setsockopt (x.s, ZMQ_WSS_HOSTNAME, "localhost", 9) == -1)
+            die ("wss trust options");
+    }
     if (sc->setup)
         sc->setup (&x, role);
 
-    if (strcmp (mode, "bind") == 0) {
+    if (strcmp (mode, "connect") == 0 && sc->type[role] == ZMQ_DGRAM) {
+        /* DGRAM can't connect: bind a port of our own and send to the
+         * binder's "udp://ip:port". */
+        const char *scheme = strstr (endpoint, "://");
+        snprintf (x.peer_addr, sizeof x.peer_addr, "%s", scheme ? scheme + 3 : endpoint);
+        char own[64];
+        snprintf (own, sizeof own, "udp://127.0.0.1:%d", free_udp_port ());
+        if (zmq_bind (x.s, own) == -1)
+            die ("bind %s", own);
+        x.connected = 1;
+    } else if (strcmp (mode, "bind") == 0) {
         if (zmq_bind (x.s, endpoint) == -1)
             die ("bind %s", endpoint);
         char last[256];
@@ -939,6 +1272,11 @@ static int run_side (const char *name,
             die ("getsockopt ZMQ_LAST_ENDPOINT");
         printf ("%s\n", last);
         fflush (stdout);
+    } else if (sc->type[role] == ZMQ_PEER) {
+        connect_peer_fn connect_peer = (connect_peer_fn) draft_function ("zmq_connect_peer");
+        x.peer_id = connect_peer (x.s, endpoint);
+        if (x.peer_id == 0)
+            die ("connect_peer %s", endpoint);
     } else if (zmq_connect (x.s, endpoint) == -1)
         die ("connect %s", endpoint);
 
@@ -1054,6 +1392,29 @@ static int whoami (void)
     return 0;
 }
 
+/* Exits 0 if this build's library exports the draft functions some
+ * scenarios need. */
+static int has_draft_functions (void)
+{
+    for (size_t i = 0; i < sizeof draft_functions / sizeof draft_functions[0]; i++)
+        if (!draft_function (draft_functions[i]))
+            return 1;
+    return 0;
+}
+
+static int run_has_draft_functions (const char *exe)
+{
+    char *argv[] = {(char *) exe, "--has-draft-functions", NULL};
+    return reap (spawn (exe, argv, NULL), now_ms () + 5000) == 0;
+}
+
+/* Whether `exe`'s library has a zmq_has capability. */
+static int run_has (const char *exe, const char *capability)
+{
+    char *argv[] = {(char *) exe, "--has", (char *) capability, NULL};
+    return reap (spawn (exe, argv, NULL), now_ms () + 5000) == 0;
+}
+
 static int capture_whoami (const char *exe, char *buf, size_t size)
 {
     char *argv[] = {(char *) exe, "--whoami", NULL};
@@ -1086,19 +1447,43 @@ static int drive (const char *self, const char *peer, const char *filter)
     const char *local_name = INTEROP_IMPL;
     const char *peer_name = them;
     *strchr (them, ' ') = 0;
+    const int draft_ok = run_has_draft_functions (self) && run_has_draft_functions (peer);
+    if (!draft_ok)
+        printf ("%s is not a draft build, skipping the draft socket types\n",
+                run_has_draft_functions (self) ? peer_name : local_name);
 
-    transport_t transports[3] = {{"tcp", "tcp://127.0.0.1:*"},
-                                 {"ipc", "ipc://*"},
-                                 {"tcp6", "tcp://[::1]:*"}};
-    const size_t ntransports = ipv6_available () ? 3 : 2;
-    if (ntransports == 2)
+    /* A NULL endpoint: picked per run (udp). */
+    transport_t transports[6];
+    size_t ntransports = 0;
+    transports[ntransports++] = (transport_t){"tcp", "tcp://127.0.0.1:*"};
+    transports[ntransports++] = (transport_t){"ipc", "ipc://*"};
+    if (ipv6_available ())
+        transports[ntransports++] = (transport_t){"tcp6", "tcp://[::1]:*"};
+    else
         printf ("IPv6 loopback unavailable, skipping tcp6\n");
+    if (run_has (self, "WS") && run_has (peer, "WS"))
+        transports[ntransports++] = (transport_t){"ws", "ws://127.0.0.1:*/interop"};
+    else
+        printf ("WebSocket missing on one side, skipping ws\n");
+    if (run_has (self, "WSS") && run_has (peer, "WSS"))
+        transports[ntransports++] = (transport_t){"wss", "wss://127.0.0.1:*/interop"};
+    else
+        printf ("WSS missing on one side, skipping wss\n");
+    transports[ntransports++] = (transport_t){"udp", NULL};
 
     int runs = 0, failures = 0;
     for (size_t t = 0; t < ntransports; t++)
         for (size_t i = 0; i < NSCENARIOS; i++) {
             const scenario_t *sc = &scenarios[i];
             if (filter && !strstr (sc->name, filter))
+                continue;
+            if (sc->needs_draft_build && !draft_ok)
+                continue;
+            const int udp = transports[t].endpoint == NULL;
+            if (udp != (sc->udp_binder != 0))
+                continue;
+            /* Raw TCP: no ZMTP to wrap in WebSocket frames. */
+            if (sc->type[0] == ZMQ_STREAM && strncmp (transports[t].name, "ws", 2) == 0)
                 continue;
             for (int local_role = 0; local_role < 2; local_role++)
                 for (int local_binds = 1; local_binds >= 0; local_binds--) {
@@ -1107,12 +1492,18 @@ static int drive (const char *self, const char *peer, const char *filter)
                     const char *connecter_exe = local_binds ? peer : self;
                     const int binder_role =
                       local_binds ? local_role : 1 - local_role;
+                    if (udp && sc->udp_binder >= 0 && binder_role != sc->udp_binder)
+                        continue;
+                    char udp_endpoint[64];
+                    snprintf (udp_endpoint, sizeof udp_endpoint, "udp://127.0.0.1:%d",
+                              udp ? free_udp_port () : 0);
+                    const char *bind_endpoint = udp ? udp_endpoint : transports[t].endpoint;
                     char *bind_argv[] = {(char *) binder_exe,
                                          "--side",
                                          (char *) sc->name,
                                          (char *) roles[binder_role],
                                          "bind",
-                                         (char *) transports[t].endpoint,
+                                         (char *) bind_endpoint,
                                          NULL};
                     int out;
                     const int64_t deadline = now_ms () + 30000;
@@ -1122,6 +1513,13 @@ static int drive (const char *self, const char *peer, const char *filter)
                     close (out);
                     int connecter_rc = -1;
                     if (ok) {
+                        /* libzmq reports a UDP bind's ZMQ_LAST_ENDPOINT
+                         * without the scheme. */
+                        if (udp && !strstr (endpoint, "://")) {
+                            char bare[256];
+                            snprintf (bare, sizeof bare, "%s", endpoint);
+                            snprintf (endpoint, sizeof endpoint, "udp://%s", bare);
+                        }
                         char *connect_argv[] = {
                           (char *) connecter_exe,  "--side",
                           (char *) sc->name,       (char *) roles[1 - binder_role],
@@ -1153,6 +1551,10 @@ int main (int argc, char *argv[])
 {
     if (argc == 2 && strcmp (argv[1], "--whoami") == 0)
         return whoami ();
+    if (argc == 2 && strcmp (argv[1], "--has-draft-functions") == 0)
+        return has_draft_functions ();
+    if (argc == 3 && strcmp (argv[1], "--has") == 0)
+        return zmq_has (argv[2]) ? 0 : 1;
     if (argc == 6 && strcmp (argv[1], "--side") == 0)
         return run_side (argv[2], argv[3], argv[4], argv[5]);
     if (argc == 2 || argc == 3) {

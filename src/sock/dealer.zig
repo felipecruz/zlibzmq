@@ -17,7 +17,8 @@ pub const Dealer = struct {
     probe_router: bool = false,
 
     pub fn initOptions(_: *Dealer, options: *Options) void {
-        _ = options;
+        options.can_send_hello_msg = true;
+        options.can_recv_hiccup_msg = true;
     }
 
     pub fn deinit(self: *Dealer, allocator: std.mem.Allocator) void {

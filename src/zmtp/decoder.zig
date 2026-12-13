@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! ZMTP frame decoders: decoder_base_t (decoder.hpp) with the v1 (ZMTP 1.0),
-//! v2 (ZMTP 2.0 / 3.x) and raw wire formats. See encoder.zig for the frame
-//! layouts.
+//! v2 (ZMTP 2.0 / 3.x), ZWS 2.0 (WebSocket) and raw wire formats. See
+//! encoder.zig for the frame layouts.
 //!
 //! Like the encoder, a decoder is a state machine: each step names a run of
 //! bytes to fill (a header field in `tmp`, or the message body) and the step
@@ -24,11 +24,24 @@ const msg_mod = @import("../core/msg.zig");
 const Msg = msg_mod.Msg;
 const Flags = msg_mod.Flags;
 const proto = @import("v2_protocol.zig");
+const ws = @import("ws_protocol.zig");
 const allocators = @import("decoder_allocators.zig");
 const SingleAllocator = allocators.SingleAllocator;
 const SharedAllocator = allocators.SharedAllocator;
 
-const Step = enum { flags_ready, one_byte_size_ready, eight_byte_size_ready, message_ready };
+const Step = enum {
+    flags_ready,
+    one_byte_size_ready,
+    eight_byte_size_ready,
+    message_ready,
+    // ZWS 2.0.
+    ws_opcode_ready,
+    ws_size_first_byte_ready,
+    ws_short_size_ready,
+    ws_long_size_ready,
+    ws_mask_ready,
+    ws_flags_ready,
+};
 
 /// Where `read_off` points. Offsets keep the decoder movable even while
 /// filling `tmp` or the inline body of a small message.
@@ -40,7 +53,9 @@ const Buffers = union(enum) {
 };
 
 pub const Decoder = struct {
-    pub const Kind = enum { v1, v2, raw };
+    /// `ws`: frames a WebSocket client receives; `ws_masked`: frames a
+    /// server receives, which must be masked.
+    pub const Kind = enum { v1, v2, raw, ws, ws_masked };
 
     kind: Kind,
     bufs: Buffers,
@@ -55,6 +70,10 @@ pub const Decoder = struct {
     zero_copy: bool,
     /// Negative: unlimited (ZMQ_MAXMSGSIZE = -1).
     max_msg_size: i64,
+    /// ZWS: the frame's opcode, payload size and masking key.
+    ws_opcode: u8 = 0,
+    ws_size: u64 = 0,
+    ws_mask: [4]u8 = @splat(0),
 
     /// `bufsize` is the receive buffer size. `max_msg_size` and `zero_copy`
     /// only apply to the framed kinds (`zero_copy` to v2 only); raw always
@@ -63,7 +82,7 @@ pub const Decoder = struct {
         var self: Decoder = .{
             .kind = kind,
             .bufs = switch (kind) {
-                .v1 => .{ .single = try .init(gpa, bufsize) },
+                .v1, .ws, .ws_masked => .{ .single = try .init(gpa, bufsize) },
                 .v2 => .{ .shared = .init(gpa, bufsize) },
                 // One message per read, so one content slot.
                 .raw => .{ .shared = .initMax(gpa, bufsize, 1) },
@@ -72,6 +91,7 @@ pub const Decoder = struct {
                 .v1 => .one_byte_size_ready,
                 .v2 => .flags_ready,
                 .raw => .message_ready,
+                .ws, .ws_masked => .ws_opcode_ready,
             },
             .in_progress = .empty(),
             .zero_copy = zero_copy,
@@ -122,7 +142,7 @@ pub const Decoder = struct {
     pub fn resizeBuffer(self: *Decoder, new_size: usize) void {
         switch (self.kind) {
             .v2 => self.bufs.shared.resize(new_size),
-            .v1, .raw => {},
+            .v1, .raw, .ws, .ws_masked => {},
         }
     }
 
@@ -197,15 +217,101 @@ pub const Decoder = struct {
                 .eight_byte_size_ready => self.v1EightByteSizeReady(),
                 .flags_ready => self.v1FlagsReady(),
                 .message_ready => self.messageReady(.one_byte_size_ready),
+                else => unreachable,
             },
             .v2 => switch (self.next) {
                 .flags_ready => self.v2FlagsReady(),
                 .one_byte_size_ready => self.v2SizeReady(self.tmp[0], read_from),
                 .eight_byte_size_ready => self.v2SizeReady(std.mem.readInt(u64, &self.tmp, .big), read_from),
                 .message_ready => self.messageReady(.flags_ready),
+                else => unreachable,
+            },
+            .ws, .ws_masked => switch (self.next) {
+                .ws_opcode_ready => self.wsOpcodeReady(),
+                .ws_size_first_byte_ready => self.wsSizeFirstByteReady(),
+                .ws_short_size_ready => self.wsSizeKnown(std.mem.readInt(u16, self.tmp[0..2], .big)),
+                .ws_long_size_ready => self.wsSizeKnown(std.mem.readInt(u64, &self.tmp, .big)),
+                .ws_mask_ready => self.wsMaskReady(),
+                .ws_flags_ready => self.wsFlagsReady(),
+                .message_ready => self.wsMessageReady(),
+                else => unreachable,
             },
             .raw => unreachable,
         };
+    }
+
+    // ZWS 2.0: [FIN|opcode] [MASK|size7] [size16 | size64] [mask key]
+    // payload, the payload of a binary frame starting with a flags byte.
+
+    fn wsOpcodeReady(self: *Decoder) err.Error!bool {
+        // Fragmented messages are not supported.
+        if (self.tmp[0] & 0x80 == 0) return error.Proto;
+        self.ws_opcode = self.tmp[0] & 0x0f;
+        self.msg_flags = switch (self.ws_opcode) {
+            ws.opcode_binary => 0,
+            ws.opcode_close => Flags.command | Flags.close_cmd,
+            ws.opcode_ping => Flags.command | Flags.ping,
+            ws.opcode_pong => Flags.command | Flags.pong,
+            else => return error.Proto,
+        };
+        self.nextStep(.tmp, 1, .ws_size_first_byte_ready);
+        return false;
+    }
+
+    fn wsSizeFirstByteReady(self: *Decoder) err.Error!bool {
+        const masked = self.tmp[0] & 0x80 != 0;
+        if (masked != (self.kind == .ws_masked)) return error.Proto;
+        const size = self.tmp[0] & 0x7f;
+        switch (size) {
+            126 => self.nextStep(.tmp, 2, .ws_short_size_ready),
+            127 => self.nextStep(.tmp, 8, .ws_long_size_ready),
+            else => return self.wsSizeKnown(size),
+        }
+        return false;
+    }
+
+    fn wsSizeKnown(self: *Decoder, size: u64) err.Error!bool {
+        self.ws_size = size;
+        if (self.kind == .ws_masked) {
+            self.nextStep(.tmp, 4, .ws_mask_ready);
+            return false;
+        }
+        return self.wsMaskReady();
+    }
+
+    fn wsMaskReady(self: *Decoder) err.Error!bool {
+        if (self.kind == .ws_masked) @memcpy(&self.ws_mask, self.tmp[0..4]);
+        if (self.ws_opcode != ws.opcode_binary) return self.wsBodyReady();
+        // A binary frame has at least its flags byte.
+        if (self.ws_size == 0) return error.Proto;
+        self.nextStep(.tmp, 1, .ws_flags_ready);
+        return false;
+    }
+
+    fn wsFlagsReady(self: *Decoder) err.Error!bool {
+        const flags = self.tmp[0] ^ self.ws_mask[0];
+        if (flags & ws.more_flag != 0) self.msg_flags |= Flags.more;
+        if (flags & ws.command_flag != 0) self.msg_flags |= Flags.command;
+        self.ws_size -= 1;
+        return self.wsBodyReady();
+    }
+
+    fn wsBodyReady(self: *Decoder) err.Error!bool {
+        if (self.exceedsMax(self.ws_size)) return error.MsgSize;
+        const size = std.math.cast(usize, self.ws_size) orelse return error.MsgSize;
+        try self.initBody(size);
+        self.in_progress.setFlags(self.msg_flags);
+        self.nextStep(.body, size, .message_ready);
+        return false;
+    }
+
+    fn wsMessageReady(self: *Decoder) bool {
+        if (self.kind == .ws_masked) {
+            // The flags byte of a binary frame used the first mask byte.
+            const offset: usize = @intFromBool(self.ws_opcode == ws.opcode_binary);
+            for (self.in_progress.slice(), 0..) |*b, i| b.* ^= self.ws_mask[(offset + i) % 4];
+        }
+        return self.messageReady(.ws_opcode_ready);
     }
 
     fn messageReady(self: *Decoder, first: Step) bool {

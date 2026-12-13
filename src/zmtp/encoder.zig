@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! ZMTP frame encoders: encoder_base_t (encoder.hpp) with the v1 (ZMTP 1.0),
-//! v2 (ZMTP 2.0 / 3.0), v3.1 and raw wire formats.
+//! v2 (ZMTP 2.0 / 3.0), v3.1, ZWS 2.0 (WebSocket) and raw wire formats.
 //!
 //! The encoder is a small state machine. Each step points the writer at a
 //! run of bytes (a frame header in `tmp`, or the message body) and names
@@ -22,19 +22,23 @@ const msg_mod = @import("../core/msg.zig");
 const Msg = msg_mod.Msg;
 const Flags = msg_mod.Flags;
 const proto = @import("v2_protocol.zig");
+const ws = @import("ws_protocol.zig");
+const random = @import("../core/random.zig");
 
 const Step = enum { message_ready, size_ready };
 
 /// Where `write_off` points. Offsets instead of raw pointers keep the
 /// encoder movable even while the body of a small (inline) message or a
 /// header in `tmp` is half written.
-const Source = enum { none, tmp, body };
+const Source = enum { none, tmp, body, masked };
 
 /// Largest header: v3.1 long frame + "\x09SUBSCRIBE".
 const tmp_size = 9 + msg_mod.sub_cmd_name_size;
 
 pub const Encoder = struct {
-    pub const Kind = enum { v1, v2, v3_1, raw };
+    /// `ws`: a WebSocket server's frames; `ws_masked`: a client's, which
+    /// are masked.
+    pub const Kind = enum { v1, v2, v3_1, raw, ws, ws_masked };
 
     gpa: std.mem.Allocator,
     kind: Kind,
@@ -51,6 +55,12 @@ pub const Encoder = struct {
     /// libzmq tests `_in_progress != NULL`; here the message is held by
     /// value, so this says whether it is live.
     loaded: bool = false,
+    /// ZWS: the frame's masking key, where the body's mask starts, and the
+    /// masked copy of the body (libzmq masks in place unless shared; a
+    /// copy is always safe).
+    mask: [4]u8 = undefined,
+    mask_offset: usize = 0,
+    masked: Msg = .empty(),
 
     /// `bufsize` is the internal batching buffer used when the caller
     /// passes no buffer to `encode`.
@@ -66,6 +76,7 @@ pub const Encoder = struct {
 
     pub fn deinit(self: *Encoder) void {
         self.in_progress.close() catch unreachable;
+        self.masked.close() catch unreachable;
         self.gpa.free(self.buf);
     }
 
@@ -144,6 +155,7 @@ pub const Encoder = struct {
         const base: [*]u8 = switch (self.src) {
             .none, .tmp => &self.tmp,
             .body => self.in_progress.slice().ptr,
+            .masked => self.masked.slice().ptr,
         };
         return base + self.write_off;
     }
@@ -163,6 +175,7 @@ pub const Encoder = struct {
                 .v1 => self.v1MessageReady(),
                 .v2 => self.v2MessageReady(),
                 .v3_1 => self.v31MessageReady(),
+                .ws, .ws_masked => self.wsMessageReady(),
                 // Raw frames are the body alone.
                 .raw => self.nextStep(.body, self.in_progress.size(), .message_ready, true),
             },
@@ -170,7 +183,79 @@ pub const Encoder = struct {
     }
 
     fn sizeReady(self: *Encoder) void {
+        if (self.kind == .ws_masked) {
+            const body = self.in_progress.slice();
+            self.masked.close() catch unreachable;
+            self.masked.initSize(body.len) catch @panic("out of memory");
+            const dest = self.masked.slice();
+            for (body, dest, 0..) |b, *d, i| d.* = b ^ self.mask[(self.mask_offset + i) % 4];
+            self.nextStep(.masked, body.len, .message_ready, true);
+            return;
+        }
         self.nextStep(.body, self.in_progress.size(), .message_ready, true);
+    }
+
+    /// ZWS 2.0: a final WebSocket frame. Messages are binary frames whose
+    /// payload starts with a flags byte (and, as in ZMTP 3.0, a 1/0 byte
+    /// for subscribe/cancel); ping, pong and close are control frames.
+    fn wsMessageReady(self: *Encoder) void {
+        const m = &self.in_progress;
+        const must_mask = self.kind == .ws_masked;
+        var n: usize = 0;
+        var binary = false;
+        self.tmp[n] = 0x80 | @as(u8, if (m.isPing())
+            ws.opcode_ping
+        else if (m.isPong())
+            ws.opcode_pong
+        else if (m.isCloseCmd())
+            ws.opcode_close
+        else blk: {
+            binary = true;
+            break :blk ws.opcode_binary;
+        });
+        n += 1;
+
+        var size: u64 = m.size();
+        if (binary) size += 1;
+        if (m.isSubscribe() or m.isCancel()) size += 1;
+        self.tmp[n] = if (must_mask) 0x80 else 0;
+        if (size <= 125) {
+            self.tmp[n] |= @intCast(size);
+            n += 1;
+        } else if (size <= 0xffff) {
+            self.tmp[n] |= 126;
+            std.mem.writeInt(u16, self.tmp[n + 1 ..][0..2], @intCast(size), .big);
+            n += 3;
+        } else {
+            self.tmp[n] |= 127;
+            std.mem.writeInt(u64, self.tmp[n + 1 ..][0..8], size, .big);
+            n += 9;
+        }
+
+        if (must_mask) {
+            self.mask = @bitCast(random.int(u32));
+            @memcpy(self.tmp[n..][0..4], &self.mask);
+            n += 4;
+        } else {
+            self.mask = @splat(0);
+        }
+
+        var mi: usize = 0;
+        if (binary) {
+            var flags: u8 = 0;
+            if (m.flags & Flags.more != 0) flags |= ws.more_flag;
+            if (m.flags & Flags.command != 0) flags |= ws.command_flag;
+            self.tmp[n] = flags ^ self.mask[mi];
+            mi += 1;
+            n += 1;
+        }
+        if (m.isSubscribe() or m.isCancel()) {
+            self.tmp[n] = @as(u8, @intFromBool(m.isSubscribe())) ^ self.mask[mi];
+            mi += 1;
+            n += 1;
+        }
+        self.mask_offset = mi;
+        self.nextStep(.tmp, n, .size_ready, false);
     }
 
     fn v1MessageReady(self: *Encoder) void {

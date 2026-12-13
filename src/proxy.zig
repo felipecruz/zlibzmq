@@ -29,15 +29,15 @@ pub fn run(frontend: *SocketBase, backend: *SocketBase, capture: ?*SocketBase, c
     defer msg.close() catch {};
 
     var items = [3]zmq_poll.Item{
-        .{ .socket = frontend, .fd = 0, .events = c.ZMQ_POLLIN, .revents = 0 },
-        .{ .socket = backend, .fd = 0, .events = c.ZMQ_POLLIN, .revents = 0 },
-        .{ .socket = control, .fd = 0, .events = c.ZMQ_POLLIN, .revents = 0 },
+        .{ .socket = frontend.cHandle(), .fd = 0, .events = c.ZMQ_POLLIN, .revents = 0 },
+        .{ .socket = backend.cHandle(), .fd = 0, .events = c.ZMQ_POLLIN, .revents = 0 },
+        .{ .socket = if (control) |s| s.cHandle() else null, .fd = 0, .events = c.ZMQ_POLLIN, .revents = 0 },
     };
     // POLLOUT is checked separately: combined with POLLIN it would return
     // immediately most of the time and spin.
     var items_out = [2]zmq_poll.Item{
-        .{ .socket = frontend, .fd = 0, .events = c.ZMQ_POLLOUT, .revents = 0 },
-        .{ .socket = backend, .fd = 0, .events = c.ZMQ_POLLOUT, .revents = 0 },
+        .{ .socket = frontend.cHandle(), .fd = 0, .events = c.ZMQ_POLLOUT, .revents = 0 },
+        .{ .socket = backend.cHandle(), .fd = 0, .events = c.ZMQ_POLLOUT, .revents = 0 },
     };
     const nitems: c_int = if (control != null) 3 else 2;
     const same = frontend == backend;

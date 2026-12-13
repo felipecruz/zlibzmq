@@ -9,6 +9,7 @@
 #define ZMQ_IOTHREAD_POLLER_USE_KQUEUE 1
 #elif defined(__linux__)
 #define ZMQ_HAVE_LINUX 1
+#define ZMQ_HAVE_VSOCK 1
 #define ZMQ_IOTHREAD_POLLER_USE_EPOLL 1
 #define ZMQ_HAVE_EVENTFD 1
 #else
@@ -19,6 +20,7 @@
 #define ZMQ_HAVE_PPOLL 1
 #define ZMQ_HAVE_IPC 1
 #define ZMQ_HAVE_CURVE 1
+#define ZMQ_HAVE_WS 1
 #define ZMQ_HAVE_UIO 1
 #define ZMQ_HAVE_IFADDRS 1
 #define ZMQ_HAVE_SO_KEEPALIVE 1

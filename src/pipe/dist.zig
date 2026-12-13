@@ -121,18 +121,8 @@ pub const Dist = struct {
             return;
         }
 
-        // Small messages are copied by value into each pipe.
-        if (msg.isVsm()) {
-            var i: usize = 0;
-            while (i < self.matching) {
-                // On failure the pipe is swapped out of [0, matching): retry the same index.
-                if (self.write(self.pipes.at(i), msg)) i += 1;
-            }
-            msg.init();
-            return;
-        }
-
-        // Large messages share one buffer: take a reference per extra pipe.
+        // Every pipe gets a copy of the message by value. Large payloads and
+        // long groups are shared: take a reference per extra pipe.
         msg.addRefs(@intCast(self.matching - 1));
         var failed: u32 = 0;
         var i: usize = 0;

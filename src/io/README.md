@@ -14,8 +14,9 @@ lives in io threads (the socket's own thread only creates the objects).
 
 | File | libzmq | Role |
 |---|---|---|
-| `session.zig` | `session_base_t`, `req_session_t` | Owns the pipe to the socket and the current engine; reconnects (connect side); REQ reply shape check; ZAP pipe. |
+| `session.zig` | `session_base_t`, `req_session_t`, `radio_session_t`, `dish_session_t` | Owns the pipe to the socket and the current engine; reconnects (connect side); REQ reply shape check; RADIO/DISH group frames and JOIN/LEAVE commands; ZAP pipe. |
 | `stream_engine.zig` | `stream_engine_base_t`, `zmtp_engine_t`, `raw_engine_t` | Greeting + version negotiation (1.0, 2.0, 3.0, 3.1), mechanism handshake, heartbeats, handshake timeout, raw mode for ZMQ_STREAM. |
+| `udp_engine.zig` | `udp_engine_t` | udp:// endpoints: one datagram per message, `[group len][group][body]` (RADIO/DISH) or raw with an "ip:port" frame (DGRAM); multicast setup. The session creates it directly, with no connecter. |
 | `listener.zig` | `stream_listener_base_t`, `tcp_listener_t`, `ipc_listener_t` | Accepts connections; each gets an engine and a new session. |
 | `connecter.zig` | `stream_connecter_base_t`, `tcp_connecter_t`, `ipc_connecter_t` | One connect attempt with reconnect backoff/jitter, connect timeout, reconnect-stop. |
 | `endpoint.zig` | `endpoint_uri_pair_t` | Local/remote endpoint strings for monitor events. |

@@ -21,6 +21,7 @@ const Command = @import("../actor/command.zig").Command;
 const SocketBase = @import("../sock/socket_base.zig").SocketBase;
 const Session = @import("../io/session.zig").Session;
 const Options = @import("../sock/options.zig").Options;
+const EndpointPair = @import("../io/endpoint.zig").EndpointPair;
 
 const message_pipe_granularity = 256;
 
@@ -138,12 +139,19 @@ pub const Pipe = struct {
     delay: bool = true,
     /// Routing id assigned by a ROUTER socket (owned).
     routing_id: []u8 = &.{},
+    /// Routing id assigned by a SERVER socket.
+    server_routing_id: u32 = 0,
     conflate: bool,
     /// Inproc connect before bind: the peer end isn't attached to a socket
     /// yet and still carries our thread id, so no command may be sent to it.
     peer_pending: bool = false,
     /// terminate(delay) requested while `peer_pending`; runs on `peerConnected`.
     deferred_term: ?bool = null,
+    /// ZMQ_DISCONNECT_MSG of the peer socket, written to it when this end
+    /// goes away (inproc).
+    disconnect_msg: Msg = .empty(),
+    /// The connection's endpoints (owned), for ZMQ_EVENT_PIPES_STATS.
+    endpoint_pair: ?*EndpointPair = null,
 
     /// HWM settings for one pipe end (see `applyHwms`).
     pub const Hwms = struct { in_boost: i32, out_boost: i32, inhwm: i32, outhwm: i32 };
@@ -448,6 +456,7 @@ pub const Pipe = struct {
             .pipe_term_ack => self.processPipeTermAck(),
             .pipe_hwm => |h| self.setHwms(h.inhwm, h.outhwm),
             .hiccup => |p| self.processHiccup(p),
+            .pipe_peer_stats => |s| self.object.sendPipeStatsPublish(s.socket, s.queue_count, self.msgs_written - self.peers_msgs_read, s.endpoint),
             else => unreachable,
         }
     }
@@ -514,10 +523,63 @@ pub const Pipe = struct {
             in.destroy(self.allocator());
             self.in_pipe = null;
         }
+        self.disconnect_msg.close() catch unreachable;
+        if (self.endpoint_pair) |ep| ep.destroy(self.allocator());
         self.allocator().free(self.routing_id);
         self.allocator().destroy(self);
     }
+
+    pub fn setEndpointPair(self: *Pipe, pair: EndpointPair) void {
+        const copy = pair.dupe(self.allocator()) catch @panic("out of memory");
+        if (self.endpoint_pair) |ep| ep.destroy(self.allocator());
+        self.endpoint_pair = copy;
+    }
+
+    /// Asks the peer end for its queue size; the answer goes to `socket` as
+    /// a ZMQ_EVENT_PIPES_STATS event.
+    pub fn sendStatsToPeer(self: *Pipe, socket: *SocketBase) void {
+        if (self.state != .active) return;
+        const pair = if (self.endpoint_pair) |ep| ep.* else EndpointPair{};
+        const copy = pair.dupe(self.allocator()) catch @panic("out of memory");
+        self.object.sendPipePeerStats(self.peer.?, self.msgs_written - self.peers_msgs_read, socket, copy);
+    }
+
+    pub fn setDisconnectMsg(self: *Pipe, bytes: []const u8) void {
+        self.disconnect_msg.close() catch unreachable;
+        self.disconnect_msg.initBuffer(bytes) catch @panic("out of memory");
+    }
+
+    /// Writes the disconnect message, if any, in place of a half-written
+    /// message, regardless of the HWM.
+    pub fn sendDisconnectMsg(self: *Pipe) void {
+        const out = self.out_pipe orelse return;
+        if (self.disconnect_msg.size() == 0) return;
+        self.rollback();
+        out.write(self.disconnect_msg, false);
+        self.flush();
+        self.disconnect_msg.init();
+    }
+
+    /// Writes ZMQ_HICCUP_MSG to the socket after a reconnect, regardless of
+    /// the HWM.
+    pub fn sendHiccupMsg(self: *Pipe, bytes: []const u8) void {
+        const out = self.out_pipe orelse return;
+        if (bytes.len == 0) return;
+        var msg: Msg = .empty();
+        msg.initBuffer(bytes) catch @panic("out of memory");
+        out.write(msg, false);
+        self.flush();
+    }
 };
+
+/// Sends ZMQ_HELLO_MSG as the first message on `pipe`.
+pub fn sendHelloMsg(pipe: *Pipe, options: *const Options) void {
+    var hello: Msg = .empty();
+    hello.initBuffer(options.helloMsg()) catch @panic("out of memory");
+    const written = pipe.write(&hello);
+    std.debug.assert(written);
+    pipe.flush();
+}
 
 /// Sends `options.routing_id` as the first message on `pipe`.
 pub fn sendRoutingId(pipe: *Pipe, options: *const Options) void {

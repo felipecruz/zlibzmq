@@ -277,6 +277,122 @@ static size_t seeds_stream (input_t *out)
     return n;
 }
 
+/* ------------------------------------------------------------------ */
+/* ZWS 2.0 (WebSocket)                                                  */
+
+/* One final WebSocket frame. `flags` >= 0 makes a binary frame whose
+ * payload starts with that ZWS flags byte; otherwise a control frame
+ * (`opcode`). Clients mask their frames. */
+static void ws_frame (input_t *in,
+                      int opcode,
+                      int flags,
+                      const void *payload,
+                      size_t size,
+                      int masked)
+{
+    const unsigned char mask[4] = {0x12, 0x34, 0x56, 0x78};
+    const size_t total = size + (flags >= 0 ? 1 : 0);
+    put_byte (in, (unsigned char) (0x80 | opcode));
+    const unsigned char m = masked ? 0x80 : 0;
+    if (total <= 125)
+        put_byte (in, (unsigned char) (m | total));
+    else if (total <= 0xffff) {
+        put_byte (in, m | 126);
+        put_be (in, total, 2);
+    } else {
+        put_byte (in, m | 127);
+        put_be (in, total, 8);
+    }
+    if (masked)
+        put (in, mask, 4);
+    size_t i = 0;
+    if (flags >= 0)
+        put_byte (in, (unsigned char) flags ^ (masked ? mask[i++] : 0));
+    for (size_t j = 0; j < size; j++, i++)
+        put_byte (in, ((const unsigned char *) payload)[j]
+                        ^ (masked ? mask[i % 4] : 0));
+}
+
+/* Pads an HTTP head to exactly `size` bytes (the fuzzers send the
+ * handshake as one fixed-size chunk) with a filler header. */
+static void http_head (input_t *in, const char *lines, size_t size)
+{
+    const size_t used = strlen (lines) + strlen ("X-Pad: \r\n\r\n");
+    put_str (in, lines);
+    put_str (in, "X-Pad: ");
+    for (size_t i = used; i < size; i++)
+        put_byte (in, 'a');
+    put_str (in, "\r\n\r\n");
+}
+
+/* `bind`: for test_bind_ws_fuzzer (we are the client: a 192-byte upgrade
+ * request, masked frames, toward a DEALER); otherwise for
+ * test_connect_ws_fuzzer (we are the server: a 166-byte 101 response,
+ * then a 29-byte READY, toward a PULL). Our client checks
+ * Sec-WebSocket-Accept, which can't match its random key, so the connect
+ * inputs mostly exercise the handshake rejection. */
+static size_t seeds_ws (input_t *out, int bind)
+{
+    size_t n = 0;
+    const int masked = bind;
+    input_t ready_body = {{0}, 0};
+    put_byte (&ready_body, 5);
+    put_str (&ready_body, "READY");
+    property (&ready_body, "Socket-Type", bind ? "DEALER" : "PUSH");
+
+    for (int variant = 0; variant < 4; variant++) {
+        input_t *in = &out[n++];
+        if (bind)
+            http_head (in,
+                       "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                       "Sec-WebSocket-Protocol: ZWS2.0/NULL\r\n"
+                       "Sec-WebSocket-Version: 13\r\n",
+                       192);
+        else
+            http_head (in,
+                       "HTTP/1.1 101 Switching Protocols\r\n"
+                       "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                       "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+                       "Sec-WebSocket-Protocol: ZWS2.0/NULL\r\n",
+                       166);
+        ws_frame (in, 2, 2, ready_body.data, ready_body.size, masked);
+        switch (variant) {
+            case 0: /* messages, multipart, a large one */
+                ws_frame (in, 2, 0, "abc", 3, masked);
+                ws_frame (in, 2, 1, "part", 4, masked);
+                ws_frame (in, 2, 0, "end", 3, masked);
+                {
+                    unsigned char big[300];
+                    memset (big, 'x', sizeof big);
+                    ws_frame (in, 2, 0, big, sizeof big, masked);
+                }
+                break;
+            case 1: /* ping, pong, close */
+                ws_frame (in, 9, -1, "", 0, masked);
+                ws_frame (in, 10, -1, "", 0, masked);
+                ws_frame (in, 8, -1, "\x03\xe8", 2, masked);
+                break;
+            case 2: /* the other side's masking, an empty binary frame */
+                ws_frame (in, 2, 0, "abc", 3, !masked);
+                put_byte (in, 0x82);
+                put_byte (in, masked ? 0x80 : 0);
+                break;
+            default: /* a fragment, a text frame, a huge length */
+                put_byte (in, 0x02);
+                put_byte (in, 0x01);
+                put_byte (in, 0x00);
+                ws_frame (in, 1, -1, "text", 4, masked);
+                put_byte (in, 0x82);
+                put_byte (in, (masked ? 0x80 : 0) | 127);
+                put_be (in, 0x7fffffffffffffffULL, 8);
+                break;
+        }
+    }
+    return n;
+}
+
 static size_t seeds_endpoints (input_t *out)
 {
     static const char *const endpoints[] = {
@@ -357,11 +473,12 @@ static size_t seeds_z85 (input_t *out)
 /* ------------------------------------------------------------------ */
 /* Mutation and output                                                  */
 
-static void mutate (input_t *in, int keep_greeting)
+/* Mutates past the first `keep` bytes (a greeting or handshake head). */
+static void mutate (input_t *in, size_t keep)
 {
     static const unsigned char interesting[] = {0x00, 0x01, 0x02, 0x04,
                                                 0x7f, 0x80, 0xfe, 0xff};
-    const size_t floor = keep_greeting && in->size > 64 ? 64 : 0;
+    const size_t floor = keep && in->size > keep ? keep : 0;
     const int rounds = 1 + (int) below (6);
     for (int r = 0; r < rounds; r++) {
         const size_t span = in->size - floor;
@@ -547,7 +664,7 @@ static void write_corpus (const char *root,
                           size_t cases,
                           size_t shard_size,
                           size_t scale,
-                          int keep_greeting)
+                          size_t keep)
 {
     for (size_t i = 0; i < cases * scale; i++) {
         const size_t shard = i / (shard_size * scale);
@@ -560,7 +677,7 @@ static void write_corpus (const char *root,
         input_t in;
         memcpy (&in, &seeds[i % nseeds], sizeof in);
         if (i >= nseeds)
-            mutate (&in, keep_greeting && (rng () & 1));
+            mutate (&in, keep && (rng () & 1) ? keep : 0);
         if (in.size == 0)
             in.data[in.size++] = 0; /* empty files are skipped */
         const size_t len = strlen (path);
@@ -598,17 +715,17 @@ int main (int argc, char *argv[])
 
     memset (seeds, 0, sizeof seeds);
     n = seeds_null (seeds, "SUB", 2);
-    write_corpus (root, "test_bind_null_fuzzer", seeds, n, cases, shard_size, 1, 1);
+    write_corpus (root, "test_bind_null_fuzzer", seeds, n, cases, shard_size, 1, 64);
     /* test_connect_stream_fuzzer reads this corpus too. */
     memset (seeds, 0, sizeof seeds);
     n = seeds_null (seeds, "PUB", 1);
-    write_corpus (root, "test_connect_null_fuzzer", seeds, n, cases, shard_size, 1, 1);
+    write_corpus (root, "test_connect_null_fuzzer", seeds, n, cases, shard_size, 1, 64);
     memset (seeds, 0, sizeof seeds);
     n = seeds_curve (seeds, 1);
-    write_corpus (root, "test_bind_curve_fuzzer", seeds, n, cases, shard_size, 1, 1);
+    write_corpus (root, "test_bind_curve_fuzzer", seeds, n, cases, shard_size, 1, 64);
     memset (seeds, 0, sizeof seeds);
     n = seeds_curve (seeds, 0);
-    write_corpus (root, "test_connect_curve_fuzzer", seeds, n, cases, shard_size, 1, 1);
+    write_corpus (root, "test_connect_curve_fuzzer", seeds, n, cases, shard_size, 1, 64);
     memset (seeds, 0, sizeof seeds);
     n = seeds_stream (seeds);
     write_corpus (root, "test_bind_stream_fuzzer", seeds, n, cases, shard_size, 1, 0);
@@ -622,5 +739,11 @@ int main (int argc, char *argv[])
     memset (seeds, 0, sizeof seeds);
     n = seeds_z85 (seeds);
     write_corpus (root, "test_z85_decode_fuzzer", seeds, n, cases, shard_size, 4, 0);
+    memset (seeds, 0, sizeof seeds);
+    n = seeds_ws (seeds, 1);
+    write_corpus (root, "test_bind_ws_fuzzer", seeds, n, cases, shard_size, 1, 192);
+    memset (seeds, 0, sizeof seeds);
+    n = seeds_ws (seeds, 0);
+    write_corpus (root, "test_connect_ws_fuzzer", seeds, n, cases, shard_size, 1, 166);
     return 0;
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! zlibzmq: libzmq rewritten in Zig.
+//! The zlibzmq engine, shared by the C ABI (c_api.zig) and the Zig API
+//! (zmq.zig).
 //! Architecture and diagrams: docs/architecture.md.
 
 pub const c = @import("zmq_h");
@@ -57,4 +58,5 @@ pub const vsock_address = @import("net/vsock_address.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = @import("fuzz_test.zig");
 }

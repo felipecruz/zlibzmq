@@ -2,144 +2,201 @@
 
 [![CI](https://github.com/felipecruz/zlibzmq/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/felipecruz/zlibzmq/actions/workflows/ci.yml)
 
-A drop-in replacement for [libzmq](https://github.com/zeromq/libzmq), written in Zig
-with modern tooling.
+zlibzmq is [libzmq](https://github.com/zeromq/libzmq), the ZeroMQ messaging library,
+rewritten in Zig. It builds a `libzmq` that existing programs can use without being
+recompiled: same header, same functions, same behaviour on the wire. Zig programs can
+also use it directly, as a Zig package with an idiomatic API.
 
 > [!WARNING]
 > **This is an experiment. Do not use it in critical systems.**
 > zlibzmq is an attempt to find out how far a faithful port of libzmq to Zig can go.
 > It does not intend to replace the original implementation, which remains the
-> reference. The port is incomplete, and it has not been battle-tested.
+> reference. It has not been battle-tested.
 
-## What it is
+## What works
 
-- **Drop-in C ABI.** It builds `libzmq.{a,so,dylib}` from the unmodified `zmq.h`.
-  Every exported function's signature is checked at compile time against the header.
-  Programs compiled against libzmq run against zlibzmq without recompiling.
-- **A faithful port.** It keeps libzmq's architecture: the actor model, pipes and the
-  termination handshake. It does not redesign them. libzmq's own test suite is the
-  oracle: `zig build conformance` compiles the upstream tests and runs them against
-  this library.
-- **Modern tooling.** One `zig build` builds, tests, cross-compiles, lints and runs
-  ThreadSanitizer, with no CMake or autotools. There are no dependencies beyond libc.
-- **AI-contribution friendly.** The code is written to be worked on by people and
-  coding agents alike:
-  - `PLAN.md` holds the phased plan and the current status.
-  - Each subsystem has a README with diagrams.
-  - Progress can be measured: the list of upstream tests that pass, in `build.zig`.
-  - Every claim can be checked with a single command (see below).
+Almost everything libzmq does on Linux and macOS:
 
-  Contributions made with AI assistance are welcome. Please run the checks below
-  before opening a PR, and say in the PR how the change was produced.
+- **Every socket type.** PAIR, REQ/REP, DEALER/ROUTER, PUB/SUB, XPUB/XSUB, PUSH/PULL
+  and STREAM, plus the newer thread-safe "draft" types: CLIENT/SERVER, RADIO/DISH,
+  SCATTER/GATHER, CHANNEL, PEER and DGRAM.
+- **Every common transport.** In-process (`inproc://`), TCP over IPv4 and IPv6, Unix
+  domain sockets (`ipc://`), UDP, WebSocket (`ws://`), secure WebSocket (`wss://`), SOCKS5
+  proxies, and Linux vsock for talking to virtual machines.
+- **Security.** The NULL, PLAIN and CURVE mechanisms, with ZAP authentication. CURVE's
+  cryptography comes from Zig's standard library, so there is no libsodium dependency.
+- **The rest of the API.** `zmq_poll`, the newer `zmq_poller`, timers, `zmq_proxy`,
+  socket monitoring, and the protocol versions ZMTP 1.0 to 3.1.
+- **A native Zig API.** The same engine without the C ABI: error unions, slices, typed
+  socket options, and an allocator of your choice. See [Using zlibzmq from Zig](docs/zig-api.md).
 
-## Status
+Not supported: Windows, the PGM/EPGM multicast, TIPC and VMCI transports, and GSSAPI
+security.
 
-Phases 0–6 of 8 are done. The inproc, TCP and IPC transports work, speaking
-ZMTP 1.0 to 3.1 with the NULL, PLAIN and CURVE security mechanisms (and ZAP), with the PAIR, DEALER,
-ROUTER, REQ, REP, PUSH, PULL, PUB, SUB, XPUB, XSUB and STREAM socket types and the thread-safe draft
-types CLIENT, SERVER, RADIO, DISH, GATHER, SCATTER, CHANNEL and PEER and the draft DGRAM, plus
-`zmq_poll`, `zmq_poller`, `zmq_timers`, `zmq_proxy` and the socket monitor. 96 of libzmq's own tests
-pass against it (117 in draft builds),
-and every socket pair and security mechanism interoperates over TCP and IPC with the reference C
-libzmq in both directions. CURVE uses Zig's standard library crypto, so there is no libsodium
-dependency. Besides TCP, IPC and inproc it speaks WebSocket (`ws://`), UDP (RADIO/DISH, DGRAM) and SOCKS5
-proxies, on Linux vsock (`vsock://`), and with `-Dwss=true` WebSocket over TLS (`wss://`, on
-[Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 3.6, compiled in).
-See [PLAN.md](PLAN.md#9-status)
-for details and the list of conformance tests that pass.
+There are no dependencies beyond libc. Secure WebSocket is optional (`-Dwss=true`):
+it compiles [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 3.6 into the library.
 
-### Compatibility
+## How we know it works
 
-| | Linux (epoll) | macOS (kqueue) | Windows |
+zlibzmq doesn't have tests of its own design as its main yardstick. It is checked
+against libzmq itself and against real software built on top of libzmq:
+
+- **libzmq's own test suite.** 96 of libzmq's tests pass unmodified against zlibzmq
+  (117 with the draft API), compiled straight from the upstream source tree.
+- **Talking to the real thing.** An interop harness pairs zlibzmq with the C libzmq
+  over the network, in both directions, for every socket pattern, every security
+  mechanism and every transport they share: TCP, IPC, WebSocket, secure WebSocket and
+  UDP. Hundreds of combinations, all passing.
+- **Software built on libzmq runs unchanged on it:**
+
+  | Project | What it is | Result |
+  |---|---|---|
+  | [pyzmq](https://github.com/zeromq/pyzmq) | the Python binding | its test suite passes |
+  | [czmq](https://github.com/zeromq/czmq) | the high-level C binding | 30 of 30 selftests |
+  | [zyre](https://github.com/zeromq/zyre) | peer discovery and group messaging, on czmq | 7 of 7 selftests |
+  | [goczmq](https://github.com/zeromq/goczmq) | the Go binding, on czmq | 101 of 104 tests (103 of 106 with drafts); three are skipped because they fail with libzmq too |
+
+- **Sanitizers and fuzzing.** The unit and conformance tests also run under
+  ThreadSanitizer and Valgrind. libzmq's fuzz tests run over a generated corpus,
+  and Zig's coverage-guided fuzzer works on everything that parses what a peer
+  sends: ZMTP and WebSocket frames, the security handshakes (including a real
+  client and server with the fuzzer tampering in the middle), ZAP replies,
+  metadata, the WebSocket upgrade and Z85. It runs on every push and for longer
+  every night.
+
+All of this runs in CI on every push, on Linux and macOS.
+
+## Performance
+
+libzmq's own benchmark tools, built once against each library and run side by side
+(`zig build perf`), show zlibzmq as fast as libzmq or faster in every case. On an
+8-core AMD Ryzen running Linux:
+
+| Benchmark | libzmq | zlibzmq | |
+|---|---:|---:|---:|
+| inproc latency | 5.05 µs | 4.81 µs | 1.05× |
+| inproc throughput, 64 B messages | 4.25M msg/s | 4.39M msg/s | 1.03× |
+| TCP latency | 17.69 µs | 17.29 µs | 1.02× |
+| TCP throughput, 64 B messages | 4.52M msg/s | 4.84M msg/s | 1.07× |
+| IPC throughput, 64 B messages | 4.23M msg/s | 4.42M msg/s | 1.04× |
+| proxy throughput, 64 B messages | 5.16M msg/s | 7.49M msg/s | 1.45× |
+
+Results on Apple Silicon are similar. [PLAN.md](PLAN.md#9-status) has the full tables and how they
+were measured.
+
+## Platforms
+
+| | Linux | macOS | Windows |
 |---|---|---|---|
-| x86_64 | ✅ tested in CI | 🔨 cross-compiled | ❌ out of scope |
-| aarch64 | 🔨 cross-compiled | ✅ tested in CI | ❌ out of scope |
-| Stable API (`-Ddraft=false`) | ✅ | ✅ | — |
-| Draft API (`-Ddraft=true`) | ✅ | ⚠️ passes locally, not run in CI | — |
-| ThreadSanitizer | ✅ | ✅ | — |
-| Wire interop with C libzmq | ✅ 4.3.5 (Ubuntu package), and the pinned libzmq built with drafts, ws, wss and CURVE | ✅ 4.3.5 (Homebrew, incl. ws) | — |
-| pyzmq 27.3 test suite | ✅ | ✅ | — |
-| czmq selftests (all 30) | ✅ | ✅ | — |
+| x86_64 | ✅ tested in CI | 🔨 cross-compiled | ❌ |
+| aarch64 (ARM) | 🔨 cross-compiled | ✅ tested in CI | ❌ |
 
-| Feature | Status |
-|---|---|
-| Transports | ✅ `inproc`, `tcp` (IPv4/IPv6), `ipc` · ✅ draft: `udp` (unicast and multicast, RADIO/DISH/DGRAM) · ✅ `ws` (ZWS 2.0, NULL/PLAIN/CURVE) · ✅ SOCKS5 proxies · ✅ `vsock` (Linux) · ✅ `wss` (`-Dwss=true`) · ❌ `pgm`, `epgm`, `tipc`, `vmci` |
-| ZMTP | ✅ 1.0, 2.0, 3.0, 3.1 |
-| Security | ✅ NULL, PLAIN, CURVE + ZAP · ❌ GSSAPI (out of scope) |
-| Socket types | ✅ PAIR, REQ, REP, DEALER, ROUTER, PUB, SUB, XPUB, XSUB, PUSH, PULL, STREAM · ✅ draft: CLIENT, SERVER, RADIO, DISH, GATHER, SCATTER, CHANNEL, PEER, DGRAM |
-| Zig | 0.17.0 |
+The stable API is tested on both systems. The draft API is tested on Linux in CI and
+passes on macOS locally. It needs Zig 0.17.0.
 
-✅ tested in CI · 🔨 compiles only · ⚠️ partial coverage · ❌ not supported
-
-## Building
-
-You need Zig 0.17.0. The conformance tests also need a libzmq checkout, by default
-at `../libzmq`; use `-Dlibzmq=<path>` to point elsewhere.
+## Getting started
 
 ```sh
-zig build                       # zig-out/lib/libzmq.{a,dylib,so}, zig-out/include/zmq.h
-zig build -Ddraft=true          # also export the draft API
-zig build -Dwss=true            # also build wss:// (fetches Mbed TLS 3.6, Apache-2.0, and links it in)
-zig build test                  # Zig unit tests
-zig build conformance           # upstream libzmq tests expected to pass
-                                #   (-Dlibsodium=true adds test_security_curve, which needs libsodium)
-zig build ct -Dct=test_hwm      # build and run any single upstream test
-zig build lint                  # formatting (fix with: zig fmt src build.zig)
-zig build test -Dtsan=true      # any step above can run under ThreadSanitizer
-zig build test conformance -Dvalgrind=true   # ... or Valgrind memcheck (Linux; errors and leaks fail)
-zig build test conformance -Dcoverage=true   # ... or kcov (Linux): report in zig-out/coverage/kcov-merged
-zig build example-reqrep        # C example linked through the ABI
-zig build example-wss -Dwss=true -- cert.pem key.pem   # wss:// publisher for examples/wss-browser (browser page + JS client)
-zig build interop               # wire interop matrix against a reference C libzmq
-                                #   (-Dref-libzmq=<prefix>; default Homebrew on macOS, pkg-config elsewhere)
-zig build fuzz                  # upstream fuzz tests over a generated corpus
-                                #   (-Dfuzz-cases=N -Dfuzz-seed=S for longer runs)
-zig build pyzmq                 # build pyzmq against zlibzmq and run its test suite
-                                #   (needs python3 and network; PYZMQ_REF=<tag> to pick a release)
-zig build czmq                  # build czmq against zlibzmq and run its selftests
-                                #   (needs cmake and network; CZMQ_REF=<commit> to pick one)
+zig build                  # zig-out/lib/libzmq.{a,so,dylib} and zig-out/include/zmq.h
+zig build -Ddraft=true     # also export the draft API
+zig build -Dwss=true       # also build wss:// (fetches Mbed TLS)
 zig build -Dtarget=x86_64-linux-gnu   # cross-compile
 ```
 
-## CI and releases
+Link your program against `zig-out/lib/libzmq` exactly as you would against libzmq.
+`examples/` has a C request/reply example (`zig build example-reqrep`) and a browser
+page that talks to a C server over secure WebSocket (`examples/wss-browser`).
 
-GitHub Actions (`.github/workflows/`):
+From Zig, add the package and import its `zmq` module:
 
-- **`ci.yml`** runs on pushes to `main` and on PRs:
-  - lint, plus a [zizmor](https://docs.zizmor.sh) audit of the workflows;
-  - build, unit tests, upstream conformance, fuzz tests, the C example and interop with
-    the reference C libzmq on Linux and macOS (stable builds), plus `-Ddraft=true -Dwss=true` on Linux,
-    where interop runs against the pinned libzmq built with drafts, ws, wss and CURVE
-    (`.github/scripts/build-libzmq-ref.sh`): draft socket types, `ws://`, `wss://` and UDP;
-  - pyzmq's test suite and czmq's selftests against zlibzmq on Linux and macOS (stable builds);
-  - ThreadSanitizer runs, and the unit and conformance tests under Valgrind memcheck (Linux);
-  - line coverage of `src/` with kcov (Linux), shown in the job summary, uploaded as an artifact
-    and, on `main`, published to the `badges` branch (the README badge is off until the
-    CI numbers agree with local kcov runs);
-  - cross-compiles for x86_64/aarch64 Linux and macOS.
-- **`release.yml`** runs on a `v*` tag that matches `build.zig.zon`'s version. It runs
-  CI, then publishes a GitHub pre-release with prebuilt `libzmq` archives (lib +
-  headers) and SHA-256 checksums.
+```sh
+zig fetch --save git+https://github.com/felipecruz/zlibzmq
+```
 
-## Layout
+```zig
+// build.zig
+const zlibzmq = b.dependency("zlibzmq", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("zmq", zlibzmq.module("zmq"));
+```
+
+```zig
+const zmq = @import("zmq");
+
+const ctx = try zmq.Context.init(allocator);
+defer ctx.deinit();
+const socket = try ctx.socket(.req);
+defer socket.close();
+try socket.connect("tcp://127.0.0.1:5555");
+try socket.send("Hello", .{});
+```
+
+[docs/zig-api.md](docs/zig-api.md) is the guide. `zig build docs` generates the reference
+into `zig-out/docs`, and `zig build examples` runs the examples in `examples/zig`:
+request/reply, publish/subscribe, a pipeline of worker threads with a poller, and CURVE
+with a socket monitor.
+
+### Running the checks
+
+The conformance tests compile libzmq's test suite, so they need a libzmq checkout, by
+default at `../libzmq` (`-Dlibzmq=<path>` to point elsewhere).
+
+```sh
+zig build test             # Zig unit tests (the engine, the C ABI and the Zig API)
+zig build examples         # the Zig API examples
+zig build conformance      # libzmq's tests that pass against zlibzmq
+zig build ct -Dct=test_hwm # build and run one of libzmq's tests
+zig build lint             # formatting (fix with: zig fmt src examples/zig build.zig)
+zig build fuzz             # libzmq's fuzz tests over a generated corpus
+zig build test --fuzz -Doptimize=ReleaseSafe   # coverage-guided fuzzing of the parsers (src/fuzz_test.zig; --fuzz=1M to stop)
+zig build interop          # talk to a reference C libzmq over the wire
+zig build perf -Doptimize=ReleaseFast   # benchmarks, zlibzmq vs libzmq
+```
+
+Any of them can run under ThreadSanitizer (`-Dtsan=true`), Valgrind (`-Dvalgrind=true`,
+Linux) or with coverage (`-Dcoverage=true`, Linux, with kcov).
+
+The downstream projects are fetched and built from source, so these need network
+access and cmake (and Python or Go):
+
+```sh
+zig build pyzmq            # pyzmq's test suite
+zig build czmq             # czmq's selftests
+zig build zyre             # zyre's selftests, over czmq
+zig build goczmq           # goczmq's tests, over czmq
+```
+
+## Working on zlibzmq
+
+The port keeps libzmq's architecture rather than redesigning it: the same actors,
+pipes, sessions and engines, so libzmq's source stays a reliable guide to this code.
+
+- [PLAN.md](PLAN.md) has the plan, the phases, what each one delivered and what is next.
+- [docs/architecture.md](docs/architecture.md) gives an overview, and each subsystem has
+  a README with diagrams.
+- Every exported function is checked at compile time against `zmq.h`, so the ABI can't
+  drift silently.
+
+Contributions made with AI assistance are welcome. Please run the checks above before
+opening a pull request, and say in it how the change was produced.
+
+### Layout
 
 | Path | Contents |
 |---|---|
 | `include/` | `zmq.h` and `zmq_utils.h`, copied verbatim from libzmq (the ABI contract) |
 | `src/c_api.zig` | the exported `zmq_*` functions |
-| `src/actor/` | context, ownership/termination, I/O threads, reaper |
-| `src/sock/` | `SocketBase` and the socket types |
-| `src/pipe/` | message pipes, load balancing, fair queueing, distribution |
-| `src/sub/` | subscription tries for PUB/SUB |
+| `src/zmq.zig` | the Zig API (the `zmq` module) |
+| `src/core.zig` | the engine's root, shared by both |
+| `src/actor/` | context, ownership and termination, I/O threads, reaper |
+| `src/sock/` | the socket types |
+| `src/pipe/` | message pipes, load balancing, fair queueing |
+| `src/sub/` | subscription matching for PUB/SUB |
 | `src/core/` | messages, lock-free queues, mailboxes, errors |
-| `src/poll/` | io-thread reactor; `zmq_poll`, `zmq_poller`, `zmq_timers` |
-| `src/proxy.zig`, `src/os/` | `zmq_proxy`; libc wrappers |
-| `src/net/`, `src/io/`, `src/zmtp/` | TCP/IPC addresses and sockets; listeners, connecters, sessions, the stream engine; ZMTP codecs and mechanisms |
-| `conformance/` | glue for building libzmq's test suite against this library |
-| `interop/` | wire interop harness run against a reference C libzmq |
-| `fuzz/` | corpus generator for the upstream fuzz tests |
-| `downstream/` | scripts that build and test bindings (pyzmq, czmq) against this library |
-| `docs/architecture.md` | overview and diagrams |
+| `src/poll/` | the I/O reactor; `zmq_poll`, `zmq_poller`, timers |
+| `src/net/`, `src/io/`, `src/zmtp/` | addresses and sockets; listeners, connecters, sessions, engines; the ZMTP protocol and security mechanisms |
+| `conformance/`, `interop/`, `fuzz/`, `perf/` | running libzmq's tests, wire interop, fuzz corpus and benchmarks |
+| `downstream/` | building and testing pyzmq, czmq, zyre and goczmq against zlibzmq |
+| `examples/` | C, browser and Zig (`examples/zig`) examples |
 
 ## License
 

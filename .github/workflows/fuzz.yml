@@ -1,0 +1,51 @@
+name: Fuzz
+
+# A longer run of the coverage-guided fuzz targets (src/fuzz_test.zig) than
+# CI's per-push one.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Fuzzer runs per target (zig build test --fuzz=N; K/M/G suffixes)
+        default: 300K
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+env:
+  ZIG_VERSION: 0.17.0
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          # A run cut off mid-write can leave a coverage file the next run
+          # refuses ("pcs_len was zero"): fuzz from a clean cache.
+          use-cache: false
+      - name: Fuzz the parsers
+        env:
+          # Per target: 300K is about 2.3M runs in all, roughly an hour.
+          RUNS: ${{ inputs.runs || '300K' }}
+        # ReleaseSafe: on x86_64, Debug builds use Zig's own backend, which
+        # leaves out the fuzzer's coverage instrumentation.
+        run: zig build test --fuzz="$RUNS" -Doptimize=ReleaseSafe
+      - name: Keep the failing input
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash
+          path: .zig-cache/f/
+          if-no-files-found: ignore

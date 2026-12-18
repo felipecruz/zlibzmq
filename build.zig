@@ -178,12 +178,22 @@ const conformance_tests_no_tsan_timing = [_][]const u8{
 /// worker threads fixed 500 ms windows to start, stop and terminate; under
 /// Valgrind on CI's x86_64 runners that is sometimes too short, the test
 /// aborts before joining them, and the thread handles show up as leaks
-/// (clean when it completes: 5/5 locally, and on rerun).
+/// (clean when it completes: 5/5 locally, and on rerun). test_security_zap
+/// connects each client before it calls zmq_socket_monitor on it, so a
+/// handshake that fails before that call (the ZAP round trip included)
+/// raises its HANDSHAKE_FAILED event with no monitor to send it to, and the
+/// test waits for it forever, as it would with libzmq; under kcov the test's
+/// own thread is slow enough for that to happen (twice in CI's coverage job).
 const conformance_tests_too_slow_instrumented = [_][]const u8{
     "test_hwm_pubsub",
     "test_many_sockets",
     "test_proxy",
+    "test_security_zap",
 };
+
+/// libzmq's perf/ tools that only use the public API (`zig build perf`),
+/// and perf/thr.c, which replaces local_thr/remote_thr (see there).
+const perf_tools = [_][]const u8{ "inproc_lat", "inproc_thr", "local_lat", "remote_lat", "proxy_thr", "thr" };
 
 /// Mbed TLS 3.6 (library/), compiled into libzmq with -Dwss=true.
 const mbedtls_sources = [_][]const u8{
@@ -344,8 +354,9 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "draft", draft);
     options.addOption(bool, "wss", wss);
 
-    const core = b.addModule("zmq", .{
-        .root_source_file = b.path("src/root.zig"),
+    // The engine, shared by the C ABI and the Zig API.
+    const core = b.createModule(.{
+        .root_source_file = b.path("src/core.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -357,6 +368,16 @@ pub fn build(b: *std.Build) void {
         },
     });
     if (wss) addMbedTls(b, core, target, optimize);
+
+    // The native Zig API, for `b.dependency("zlibzmq", ...).module("zmq")`.
+    const zig_api = b.addModule("zmq", .{
+        .root_source_file = b.path("src/zmq.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = tsan,
+        .imports = &.{.{ .name = "core", .module = core }},
+    });
 
     const c_api = b.createModule(.{
         .root_source_file = b.path("src/c_api.zig"),
@@ -381,7 +402,7 @@ pub fn build(b: *std.Build) void {
 
     // Zig unit tests.
     const test_step = b.step("test", "Run Zig unit tests");
-    for ([_]*std.Build.Module{ core, c_api }) |mod| {
+    for ([_]*std.Build.Module{ core, c_api, zig_api }) |mod| {
         const unit_tests = b.addTest(.{ .root_module = mod });
         test_step.dependOn(&runner.run(b, unit_tests).step);
     }
@@ -435,8 +456,8 @@ pub fn build(b: *std.Build) void {
 
     // Lint: canonical formatting. In 0.17 `zig fmt` also flags deprecated
     // builtins (e.g. @intFromEnum -> @backingInt); `zig fmt src build.zig` fixes both.
-    const lint_step = b.step("lint", "Check formatting (fix with `zig fmt src build.zig`)");
-    lint_step.dependOn(&b.addFmt(.{ .paths = &.{ b.path("src"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true }).step);
+    const lint_step = b.step("lint", "Check formatting (fix with `zig fmt src examples/zig build.zig`)");
+    lint_step.dependOn(&b.addFmt(.{ .paths = &.{ b.path("src"), b.path("examples/zig"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true }).step);
 
     // Plain C example linked against the shared library, i.e. through the ABI.
     const reqrep_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
@@ -449,6 +470,35 @@ pub fn build(b: *std.Build) void {
     const run_reqrep = b.addRunArtifact(reqrep);
     run_reqrep.addPassthruArgs();
     b.step("example-reqrep", "Run the C REQ/REP example (args: -- [endpoint] [round-trips])").dependOn(&run_reqrep.step);
+
+    // API reference for the Zig module, from its doc comments.
+    const docs_obj = b.addObject(.{ .name = "zmq", .root_module = zig_api });
+    const install_docs = b.addInstallDirectory(.{
+        .source_dir = docs_obj.getEmittedDocs(),
+        .install_dir = .prefix,
+        .install_subdir = "docs",
+    });
+    b.step("docs", "Generate the Zig API reference into zig-out/docs").dependOn(&install_docs.step);
+
+    // Zig examples, on the native API (examples/zig). `zig build examples`
+    // runs them all.
+    const examples_step = b.step("examples", "Run the Zig API examples");
+    for ([_][]const u8{ "hello", "pubsub", "pipeline", "curve" }) |name| {
+        const exe = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("examples/zig/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+                .sanitize_thread = tsan,
+                .imports = &.{.{ .name = "zmq", .module = zig_api }},
+            }),
+        });
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        b.step(b.fmt("example-{s}", .{name}), b.fmt("Run examples/zig/{s}.zig", .{name})).dependOn(&run.step);
+        examples_step.dependOn(&run.step);
+    }
 
     // examples/wss-browser: a wss:// publisher for the browser page.
     const wss_step = b.step("example-wss", "Run the wss:// publisher for examples/wss-browser (needs -Dwss=true; args: -- [cert.pem] [key.pem] [endpoint])");
@@ -492,6 +542,42 @@ pub fn build(b: *std.Build) void {
     run_interop.has_side_effects = true;
     b.step("interop", "Run the wire interop matrix against the reference C libzmq (args: -- [scenario-filter])").dependOn(&run_interop.step);
 
+    // libzmq's perf tools, built against zlibzmq and against the reference
+    // libzmq (as for interop), run side by side by perf/compare.sh.
+    const perf_step = b.step("perf", "Compare libzmq's perf tools against zlibzmq and the reference libzmq (use -Doptimize=ReleaseFast; args: -- [runs])");
+    const run_perf = b.addSystemCommand(&.{ "sh", "perf/compare.sh" });
+    run_perf.setCwd(b.path("."));
+    const perf_dirs = [_][]const u8{ "perf/zlibzmq", "perf/libzmq" };
+    for (perf_dirs, 0..) |dir, impl| {
+        for (perf_tools) |tool| {
+            const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .link_libcpp = true });
+            if (std.mem.eql(u8, tool, "thr")) {
+                mod.addCSourceFile(.{ .file = b.path("perf/thr.c"), .flags = &.{"-std=c99"} });
+                mod.addIncludePath(b.path("include"));
+            } else {
+                mod.addCSourceFile(.{ .file = b.path(libzmq_dir).path(b, b.fmt("perf/{s}.cpp", .{tool})), .flags = &.{"-std=c++11"} });
+            }
+            // Their platform.hpp: ours, as for the conformance tests.
+            mod.addIncludePath(b.path("conformance"));
+            if (impl == 0) {
+                mod.linkLibrary(static_lib);
+            } else {
+                if (ref_prefix) |prefix| {
+                    mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
+                    mod.addRPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
+                }
+                mod.linkSystemLibrary("zmq", .{ .use_pkg_config = if (ref_prefix == null) .yes else .no });
+            }
+            const exe = b.addExecutable(.{ .name = tool, .root_module = mod });
+            const install = b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = dir } } });
+            run_perf.step.dependOn(&install.step);
+        }
+        run_perf.addDirectoryArg(.{ .relative = .{ .base = .install_prefix, .sub_path = dir } });
+    }
+    run_perf.addPassthruArgs();
+    run_perf.has_side_effects = true;
+    perf_step.dependOn(&run_perf.step);
+
     // pyzmq built from source against the installed library, then its test
     // suite (fetches pyzmq and its Python dependencies).
     const run_pyzmq = b.addSystemCommand(&.{ "sh", "downstream/pyzmq.sh" });
@@ -514,6 +600,30 @@ pub fn build(b: *std.Build) void {
     run_czmq.has_side_effects = true;
     run_czmq.step.dependOn(b.getInstallStep());
     b.step("czmq", "Build czmq against zlibzmq and run its selftests (args: -- [test names])").dependOn(&run_czmq.step);
+
+    // zyre, on top of czmq (fetches both; needs cmake).
+    const run_zyre = b.addSystemCommand(&.{ "sh", "downstream/zyre.sh" });
+    run_zyre.setCwd(b.path("."));
+    run_zyre.addDirectoryArg(.{ .relative = .{ .base = .install_prefix } });
+    _ = run_zyre.addOutputDirectoryArg("zyre");
+    run_zyre.addArg(if (draft) "draft" else "stable");
+    run_zyre.addPassthruArgs();
+    run_zyre.expectExitCode(0);
+    run_zyre.has_side_effects = true;
+    run_zyre.step.dependOn(b.getInstallStep());
+    b.step("zyre", "Build czmq and zyre against zlibzmq and run zyre's selftests (args: -- [test names])").dependOn(&run_zyre.step);
+
+    // goczmq, the Go binding, over czmq (fetches both; needs cmake and Go).
+    const run_goczmq = b.addSystemCommand(&.{ "sh", "downstream/goczmq.sh" });
+    run_goczmq.setCwd(b.path("."));
+    run_goczmq.addDirectoryArg(.{ .relative = .{ .base = .install_prefix } });
+    _ = run_goczmq.addOutputDirectoryArg("goczmq");
+    run_goczmq.addArg(if (draft) "draft" else "stable");
+    run_goczmq.addPassthruArgs();
+    run_goczmq.expectExitCode(0);
+    run_goczmq.has_side_effects = true;
+    run_goczmq.step.dependOn(b.getInstallStep());
+    b.step("goczmq", "Build czmq and run goczmq's Go tests against zlibzmq (args: -- [go test -run regexp])").dependOn(&run_goczmq.step);
 }
 
 fn interopExe(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, impl: []const u8) *std.Build.Step.Compile {

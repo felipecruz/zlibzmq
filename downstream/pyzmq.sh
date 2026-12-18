@@ -53,4 +53,17 @@ print("loaded:", *sorted(zmqlibs))
 if not zmqlibs or not all(l.startswith(prefix + os.sep) for l in zmqlibs):
     sys.exit(f"libzmq was not loaded from {prefix}")
 EOF
-exec venv/bin/python -m pytest tests -p no:cacheprovider --timeout=120 -q -rfE "$@"
+# test_curve_keygen_secret passes a random Z85 secret as `--secret <key>`;
+# one key in 85 starts with "-", which argparse takes for an option, so
+# the subprocess exits with a usage error whatever the libzmq. This plugin
+# marks it flaky like pyzmq's own flaky tests (retried; a real failure
+# fails every time).
+cat > zlibzmq_flaky.py <<'PY'
+import pytest
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if item.nodeid.endswith("test_curve_keygen.py::test_curve_keygen_secret"):
+            item.add_marker(pytest.mark.flaky(reruns=3))
+PY
+PYTHONPATH=. exec venv/bin/python -m pytest tests -p no:cacheprovider -p zlibzmq_flaky --timeout=120 -q -rfE "$@"

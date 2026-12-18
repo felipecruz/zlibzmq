@@ -85,6 +85,10 @@ jobs:
         run: zig build conformance -Ddraft=${{ matrix.draft }} -Dwss=${{ matrix.draft }} -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
       - name: C example through the shared library
         run: zig build example-reqrep -Ddraft=${{ matrix.draft }}
+      - name: Zig API examples
+        run: zig build examples -Ddraft=${{ matrix.draft }}
+      - name: Zig API reference
+        run: zig build docs
       - name: Upstream fuzz tests over a generated corpus
         run: zig build fuzz -Ddraft=${{ matrix.draft }} -Dlibzmq=libzmq-ref --summary all
       - name: Install the reference C libzmq
@@ -116,7 +120,43 @@ jobs:
       - name: czmq selftests against zlibzmq
         if: ${{ !matrix.draft }}
         run: zig build czmq --summary all
+      - name: zyre selftests against zlibzmq (through czmq)
+        run: zig build zyre -Ddraft=${{ matrix.draft }} --summary all
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          # goczmq is fetched by the build step, so there is no go.sum here to key a cache on.
+          cache: false
+      - name: goczmq tests against zlibzmq (through czmq)
+        run: zig build goczmq -Ddraft=${{ matrix.draft }} --summary all
 
+  fuzz:
+    # Coverage-guided fuzzing of the parsers (src/fuzz_test.zig) for a
+    # bounded number of runs; fuzz.yml runs longer every night.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          # A run cut off mid-write left a coverage file the next restored
+          # run refused ("pcs_len was zero"): fuzz from a clean cache.
+          use-cache: false
+      # The limit is per target (about 150K runs in all, a few minutes).
+      # ReleaseSafe: on x86_64, Debug builds use Zig's own backend, which
+      # leaves out the fuzzer's coverage instrumentation ("pcs_len was zero").
+      - name: Fuzz the parsers
+        run: zig build test --fuzz=20K -Doptimize=ReleaseSafe
+      - name: Keep the failing input
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash
+          path: .zig-cache/f/
+          if-no-files-found: ignore
   tsan:
     name: tsan (${{ matrix.os }})
     strategy:
@@ -153,6 +193,8 @@ jobs:
           fi
       - name: Unit tests under ThreadSanitizer
         run: zig build test -Dtsan=true
+      - name: Zig API examples under ThreadSanitizer
+        run: zig build examples -Dtsan=true
       - name: Conformance tests under ThreadSanitizer
         run: zig build conformance -Dtsan=true -Dlibzmq=libzmq-ref -Dlibsodium=true --summary all
       # The thread-safe socket types exist in draft builds only.

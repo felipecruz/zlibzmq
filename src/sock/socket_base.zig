@@ -60,8 +60,9 @@ const Dgram = @import("dgram.zig").Dgram;
 
 /// Process commands at most once per this many recv calls on the fast path.
 const inbound_poll_rate = 100;
-/// Max time between command checks on the send fast path.
-const max_command_delay_us = 1000;
+/// Max clock.ticks() between command checks on the send fast path: libzmq's
+/// max_command_delay, ~1 ms at 3 GHz with rdtsc, 3 ms with nanoseconds.
+const max_command_delay = 3_000_000;
 
 /// Process-wide socket id counter.
 var max_socket_id: std.atomic.Value(i32) = .init(0);
@@ -140,7 +141,7 @@ pub const SocketBase = struct {
     /// Set while the reaper owns the socket.
     poller: ?*Poller = null,
     handle: ?Poller.Handle = null,
-    last_command_us: u64 = 0,
+    last_command_ticks: u64 = 0,
     ticks: u32 = 0,
     /// The last message received had the MORE flag.
     rcvmore: bool = false,
@@ -893,8 +894,10 @@ pub const SocketBase = struct {
     }
 
     /// Sends one event, in the monitor's format version. Caller holds
-    /// `monitor_sync`. Unlike libzmq, sends never block: when nobody reads the
-    /// monitor endpoint, events are dropped rather than stalling this socket.
+    /// `monitor_sync`. Sends block, as libzmq's: an event raised before the
+    /// reader has connected to the monitor endpoint waits for it (tests
+    /// connect the reader after the monitored socket has started its
+    /// handshake). Context termination interrupts a blocked send.
     fn monitorEvent(self: *SocketBase, event_type: u64, values: []const u64, pair: EndpointPair) void {
         const s = self.monitor_socket orelse return;
         switch (self.monitor_event_version) {
@@ -923,7 +926,7 @@ pub const SocketBase = struct {
     fn sendFrame(s: *SocketBase, bytes: []const u8, more: bool) bool {
         var m: Msg = undefined;
         m.initBuffer(bytes) catch return false;
-        const flags: c_int = c.ZMQ_DONTWAIT | if (more) c.ZMQ_SNDMORE else 0;
+        const flags: c_int = if (more) c.ZMQ_SNDMORE else 0;
         s.send(&m, flags) catch {
             m.close() catch {};
             return false;
@@ -1111,10 +1114,10 @@ pub const SocketBase = struct {
     pub fn processCommands(self: *SocketBase, timeout: i32, throttle: bool) err.Error!void {
         if (timeout == 0 and throttle) {
             // Checking the mailbox costs a syscall when it is idle; on the
-            // send fast path do it at most once per max_command_delay_us.
-            const now = clock.nowUs();
-            if (now >= self.last_command_us and now - self.last_command_us <= max_command_delay_us) return;
-            self.last_command_us = now;
+            // send fast path do it at most once per max_command_delay.
+            const now = clock.ticks();
+            if (now >= self.last_command_ticks and now - self.last_command_ticks <= max_command_delay) return;
+            self.last_command_ticks = now;
         }
 
         // Wait (up to `timeout`) for the first command, then drain the rest.

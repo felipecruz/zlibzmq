@@ -180,8 +180,9 @@ GitHub Actions (`.github/workflows/`):
     and zyre's selftests and goczmq's tests in all three builds;
   - ThreadSanitizer runs, and the unit and conformance tests under Valgrind memcheck (Linux);
   - line coverage of `src/` with kcov (Linux), shown in the job summary, uploaded as an artifact
-    and, on `main`, published to the `badges` branch (the README badge is off until the CI
-    numbers agree with local kcov runs);
+    and, on `main`, published to the `badges` branch for the README badge. Coverage builds use
+    LLVM (and LLD on ELF): kcov only partly read the debug info of Zig's own x86_64 backend,
+    and reports covered 1 to 3 files. The job fails if fewer than 60 files have line data;
   - cross-compiles for x86_64/aarch64 Linux and macOS.
 - **`release.yml`** runs on a `v*` tag that matches `build.zig.zon`'s version. It runs CI, then
   publishes a GitHub pre-release with prebuilt `libzmq` archives (lib + headers) and SHA-256

@@ -1,6 +1,7 @@
 # zlibzmq
 
 [![CI](https://github.com/felipecruz/zlibzmq/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/felipecruz/zlibzmq/actions/workflows/ci.yml)
+[![coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/felipecruz/zlibzmq/badges/coverage.json)](https://github.com/felipecruz/zlibzmq/actions/workflows/ci.yml)
 
 zlibzmq is [libzmq](https://github.com/zeromq/libzmq), the ZeroMQ messaging library,
 rewritten in Zig. It builds a `libzmq` that existing programs can use without being

@@ -231,9 +231,6 @@ jobs:
     name: coverage (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Informational until the runners' kcov output matches local runs (the
-    # README badge is off meanwhile).
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -260,10 +257,6 @@ jobs:
       # the browsable HTML report.
       - name: Coverage summary
         run: |
-          # Diagnostics for the partial/missing reports seen on the runners.
-          kcov --version
-          ls -la zig-out/coverage | head -20
-          echo "per-binary reports: $(find zig-out/coverage -name cobertura.xml | wc -l)"
           mkdir badge
           # Too few files means kcov missed most of the debug info: fail
           # rather than publish a badge for a slice of src/.

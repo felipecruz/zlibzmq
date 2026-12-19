@@ -17,6 +17,8 @@ import xml.etree.ElementTree as ET
 parser = argparse.ArgumentParser()
 parser.add_argument("kcov_dir")
 parser.add_argument("--badge")
+parser.add_argument("--min-files", type=int, default=0,
+                    help="fail, writing no badge, if fewer source files have line data")
 args = parser.parse_args()
 
 # file -> line -> covered by some binary
@@ -54,6 +56,10 @@ print("| File | Coverage | Lines |")
 print("|---|---:|---:|")
 for pct, name, c, t in sorted(rows):
     print(f"| `{name}` | {pct:.1f}% | {c} / {t} |")
+
+if len(rows) < args.min_files:
+    sys.exit(f"only {len(rows)} files have line data (expected at least {args.min_files}): "
+             "kcov didn't read the binaries' debug info")
 
 if args.badge:
     color = next(c for limit, c in [(90, "brightgreen"), (80, "green"), (70, "yellowgreen"), (60, "yellow"), (0, "red")]

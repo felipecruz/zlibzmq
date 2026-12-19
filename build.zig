@@ -395,6 +395,9 @@ pub fn build(b: *std.Build) void {
         .root_module = c_api,
         .version = .{ .major = 5, .minor = 2, .patch = 6 },
     });
+    // Unit and conformance tests link the static library, so it needs the
+    // debug info kcov can read too (see TestRunner.kcov).
+    if (coverage) useLlvm(static_lib);
     b.installArtifact(static_lib);
     b.installArtifact(shared_lib);
     b.installFile("include/zmq.h", "include/zmq.h");
@@ -676,6 +679,7 @@ const TestRunner = union(enum) {
                 kcov.addDirectoryArg(b.path("src"));
                 kcov.addDirectoryArg(coverage_dir);
                 kcov.step.dependOn(mkdir);
+                useLlvm(artifact);
                 break :kcov kcov;
             },
         };
@@ -683,6 +687,14 @@ const TestRunner = union(enum) {
         return cmd;
     }
 };
+
+/// kcov reads line tables from DWARF. On x86_64, Debug builds otherwise use
+/// Zig's own backend and linker, whose debug info kcov only partly reads: CI
+/// reports came out covering 1 to 3 of src/'s files.
+fn useLlvm(compile: *std.Build.Step.Compile) void {
+    compile.use_llvm = true;
+    if (compile.rootModuleTarget().ofmt == .elf) compile.use_lld = true;
+}
 
 /// Compiles Mbed TLS into `mod` and gives it the translated API as the
 /// "mbedtls" import (src/tls/mbedtls.h).

@@ -14,6 +14,10 @@ also use it directly, as a Zig package with an idiomatic API.
 > It does not intend to replace the original implementation, which remains the
 > reference. It has not been battle-tested.
 
+**Latest release: [v0.0.7-a](https://github.com/felipecruz/zlibzmq/releases/tag/v0.0.7-a)**, the
+first public release. It is an early alpha: the API matches libzmq 4.3, but expect rough
+edges and report what breaks.
+
 ## What works
 
 Almost everything libzmq does on Linux and macOS:
@@ -111,7 +115,7 @@ page that talks to a C server over secure WebSocket (`examples/wss-browser`).
 From Zig, add the package and import its `zmq` module:
 
 ```sh
-zig fetch --save git+https://github.com/felipecruz/zlibzmq
+zig fetch --save git+https://github.com/felipecruz/zlibzmq#v0.0.7-a
 ```
 
 ```zig
